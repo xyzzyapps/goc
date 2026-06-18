@@ -1,0 +1,223 @@
+package preprocessor
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func preprocess(t *testing.T, src string) string {
+	t.Helper()
+	p := New()
+	out, err := p.ProcessString(src, "test.c")
+	if err != nil {
+		t.Fatalf("preprocess: %v\ninput:\n%s", err, src)
+	}
+	return out
+}
+
+func TestObjectMacro(t *testing.T) {
+	out := preprocess(t, "#define N 42\nint x = N;\n")
+	if !strings.Contains(out, "int x = 42;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestFunctionMacro(t *testing.T) {
+	out := preprocess(t, "#define MIN(a,b) ((a)<(b)?(a):(b))\nint x = MIN(1, 2);\n")
+	if !strings.Contains(out, "((1)<(2)?(1):(2))") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestStringize(t *testing.T) {
+	out := preprocess(t, "#define STR(x) #x\nconst char *s = STR(hello);\n")
+	if !strings.Contains(out, `"hello"`) {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestTokenPaste(t *testing.T) {
+	out := preprocess(t, "#define CAT(a,b) a##b\nint CAT(foo, bar) = 1;\n")
+	if !strings.Contains(out, "int foobar = 1;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestIfElifElse(t *testing.T) {
+	src := `
+#define VERSION 3
+#if VERSION > 5
+int a;
+#elif VERSION > 2
+int b;
+#else
+int c;
+#endif
+`
+	out := preprocess(t, src)
+	if !strings.Contains(out, "int b;") {
+		t.Fatalf("missing b: %q", out)
+	}
+	if strings.Contains(out, "int a;") || strings.Contains(out, "int c;") {
+		t.Fatalf("wrong branch: %q", out)
+	}
+}
+
+func TestDefined(t *testing.T) {
+	src := `
+#define FOO
+#if defined(FOO) && !defined(BAR)
+int ok;
+#endif
+`
+	out := preprocess(t, src)
+	if !strings.Contains(out, "int ok;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestIfdef(t *testing.T) {
+	out := preprocess(t, "#define X\n#ifdef X\nint y;\n#endif\n#ifndef Z\nint z;\n#endif\n")
+	if !strings.Contains(out, "int y;") || !strings.Contains(out, "int z;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestErrorActive(t *testing.T) {
+	p := New()
+	_, err := p.ProcessString("#error boom\n", "t.c")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected #error, got %v", err)
+	}
+}
+
+func TestErrorInactive(t *testing.T) {
+	p := New()
+	_, err := p.ProcessString("#if 0\n#error boom\n#endif\nint x;\n", "t.c")
+	if err != nil {
+		t.Fatalf("inactive #error should be ignored: %v", err)
+	}
+}
+
+func TestWarning(t *testing.T) {
+	p := New()
+	_, err := p.ProcessString("#warning hi\n", "t.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Warnings) != 1 {
+		t.Fatalf("warnings: %v", p.Warnings)
+	}
+}
+
+func TestFileLineStdc(t *testing.T) {
+	out := preprocess(t, "int line = __LINE__;\nconst char *f = __FILE__;\nint s = __STDC__;\n")
+	if !strings.Contains(out, "int line = 1;") {
+		t.Fatalf("LINE: %q", out)
+	}
+	if !strings.Contains(out, "int s = 1;") {
+		t.Fatalf("STDC: %q", out)
+	}
+	if !strings.Contains(out, "test.c") {
+		t.Fatalf("FILE: %q", out)
+	}
+}
+
+func TestCounter(t *testing.T) {
+	out := preprocess(t, "int a = __COUNTER__;\nint b = __COUNTER__;\n")
+	if !strings.Contains(out, "int a = 0;") || !strings.Contains(out, "int b = 1;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestPragmaOnce(t *testing.T) {
+	dir := t.TempDir()
+	hdr := filepath.Join(dir, "h.h")
+	if err := os.WriteFile(hdr, []byte("#pragma once\nint x;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "t.c")
+	if err := os.WriteFile(src, []byte("#include \"h.h\"\n#include \"h.h\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p := New()
+	out, err := p.Process(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out, "int x;") != 1 {
+		t.Fatalf("pragma once failed: %q", out)
+	}
+}
+
+func TestHasInclude(t *testing.T) {
+	dir := t.TempDir()
+	hdr := filepath.Join(dir, "found.h")
+	if err := os.WriteFile(hdr, []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "t.c")
+	code := `#if __has_include("found.h")
+int yes;
+#endif
+#if __has_include("missing.h")
+int no;
+#endif
+`
+	if err := os.WriteFile(src, []byte(code), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p := New()
+	out, err := p.Process(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "int yes;") {
+		t.Fatalf("missing yes: %q", out)
+	}
+	if strings.Contains(out, "int no;") {
+		t.Fatalf("unexpected no: %q", out)
+	}
+}
+
+func TestLineDirective(t *testing.T) {
+	out := preprocess(t, "#line 100\nint x = __LINE__;\n")
+	if !strings.Contains(out, "int x = 100;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestUndef(t *testing.T) {
+	out := preprocess(t, "#define A 1\n#undef A\n#ifndef A\nint z;\n#endif\n")
+	if !strings.Contains(out, "int z;") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestHasAttribute(t *testing.T) {
+	out := preprocess(t, "#if __has_attribute(packed)\nint p;\n#endif\n#if __has_attribute(not_an_attr)\nint n;\n#endif\n")
+	if !strings.Contains(out, "int p;") {
+		t.Fatalf("packed missing: %q", out)
+	}
+	if strings.Contains(out, "int n;") {
+		t.Fatalf("unexpected n: %q", out)
+	}
+}
+
+func TestNestedIf(t *testing.T) {
+	src := `
+#if 1
+#if 0
+int inner;
+#else
+int outer;
+#endif
+#endif
+`
+	out := preprocess(t, src)
+	if !strings.Contains(out, "int outer;") || strings.Contains(out, "int inner;") {
+		t.Fatalf("got %q", out)
+	}
+}

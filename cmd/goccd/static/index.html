@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>gocc — C to Go Assembly Playground</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1e1e2e; color: #cdd6f4; height: 100vh; display: flex; flex-direction: column; }
+  header { background: #181825; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #313244; }
+  header h1 { font-size: 18px; font-weight: 600; color: #cba6f7; }
+  header h1 span { color: #89b4fa; }
+  header .subtitle { font-size: 12px; color: #6c7086; }
+  .toolbar { display: flex; gap: 8px; align-items: center; }
+  .toolbar button { background: #89b4fa; color: #1e1e2e; border: none; padding: 8px 20px; border-radius: 6px; font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s; }
+  .toolbar button:hover { background: #b4d0fb; }
+  .toolbar button:active { background: #74a7f2; }
+  .toolbar .status { font-size: 12px; color: #6c7086; }
+  .toolbar .status.error { color: #f38ba8; }
+  .toolbar .status.ok { color: #a6e3a1; }
+  .main { display: flex; flex: 1; overflow: hidden; }
+  .panel { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .panel + .panel { border-left: 1px solid #313244; }
+  .panel-header { background: #181825; padding: 8px 16px; font-size: 12px; color: #6c7086; text-transform: uppercase; letter-spacing: .5px; border-bottom: 1px solid #313244; display: flex; justify-content: space-between; }
+  .panel-header .count { color: #45475a; }
+  textarea, .output { flex: 1; background: #1e1e2e; border: none; outline: none; resize: none; padding: 16px; font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace; font-size: 14px; line-height: 1.5; tab-size: 4; color: #cdd6f4; width: 100%; }
+  textarea::placeholder { color: #45475a; }
+  .output { overflow: auto; white-space: pre; }
+  .output .line-number { color: #45475a; user-select: none; }
+  .output .keyword { color: #cba6f7; }
+  .output .comment { color: #6c7086; font-style: italic; }
+  .output .directive { color: #f9e2af; }
+  .output .instruction { color: #89b4fa; }
+  .output .register { color: #fab387; }
+  .output .value { color: #a6e3a1; }
+  .output .label { color: #f38ba8; }
+  .error-line { background: #453031; color: #f38ba8; padding: 2px 16px; font-family: monospace; font-size: 13px; display: none; }
+  .error-line.show { display: block; }
+  @media (max-width: 768px) { .main { flex-direction: column; } .panel + .panel { border-left: none; border-top: 1px solid #313244; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1><span>gocc</span> Playground</h1>
+    <div class="subtitle">C to Go Plan 9 Assembly · <span id="lines-label">0 lines</span></div>
+  </div>
+  <div class="toolbar">
+    <span class="status" id="status">Ready</span>
+    <button id="compile-btn" onclick="compile()">▶ Compile</button>
+  </div>
+</header>
+<div id="error-line" class="error-line"></div>
+<div class="main">
+  <div class="panel">
+    <div class="panel-header">C Source <span class="count" id="source-count">0 lines</span></div>
+    <textarea id="source" placeholder="int fib(int n) {&#10;    if (n <= 1) return n;&#10;    return fib(n-1) + fib(n-2);&#10;}">#include <gocrt.h>
+
+int fact(int n) {
+    int r = 1;
+    while (n > 1) {
+        r = r * n;
+        n = n - 1;
+    }
+    return r;
+}
+
+int main(void) {
+    print_int(fact(5));
+    return 0;
+}</textarea>
+  </div>
+  <div class="panel">
+    <div class="panel-header">Assembly Output <span class="count" id="output-count">0 lines</span></div>
+    <div class="output" id="output"><span class="comment">// Click "Compile" to see Go assembly output</span></div>
+  </div>
+</div>
+
+<script>
+// Simple compile function
+async function compile() {
+  const source = document.getElementById('source');
+  const output = document.getElementById('output');
+  const status = document.getElementById('status');
+  const errorLine = document.getElementById('error-line');
+  const btn = document.getElementById('compile-btn');
+  
+  btn.disabled = true;
+  btn.textContent = '⏳ Compiling...';
+  status.className = 'status';
+  status.textContent = 'Compiling...';
+  errorLine.className = 'error-line';
+  
+  try {
+    const resp = await fetch('/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: source.value })
+    });
+    
+    const result = await resp.json();
+    
+    if (result.success) {
+      output.innerHTML = highlightAsm(result.asm);
+      status.className = 'status ok';
+      status.textContent = '✓ Compiled';
+      errorLine.className = 'error-line';
+    } else {
+      output.textContent = result.asm || '';
+      status.className = 'status error';
+      status.textContent = '✗ Error';
+      if (result.error) {
+        errorLine.textContent = result.error;
+        errorLine.className = 'error-line show';
+      }
+    }
+    
+    document.getElementById('output-count').textContent = output.textContent.split('\n').length + ' lines';
+  } catch (err) {
+    status.className = 'status error';
+    status.textContent = '✗ Network error';
+    output.textContent = 'Error: ' + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Compile';
+  }
+}
+
+// Line count
+document.getElementById('source').addEventListener('input', function() {
+  const lines = this.value.split('\n').length;
+  document.getElementById('source-count').textContent = lines + ' lines';
+  document.getElementById('lines-label').textContent = lines + ' lines';
+});
+
+// Ctrl+Enter to compile
+document.getElementById('source').addEventListener('keydown', function(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') compile();
+});
+
+// Simple syntax highlighting for Go assembly
+function highlightAsm(asm) {
+  return asm
+    .split('\n')
+    .map(line => {
+      if (!line.trim()) return '';
+      // Comments
+      if (line.trim().startsWith('//')) {
+        return '<span class="comment">' + escapeHtml(line) + '</span>';
+      }
+      // Labels (end with :)
+      if (line.trim().endsWith(':')) {
+        return '<span class="label">' + escapeHtml(line) + '</span>';
+      }
+      // Directives (TEXT, GLOBL, DATA, etc.)
+      let highlighted = escapeHtml(line);
+      highlighted = highlighted.replace(/\b(TEXT|GLOBL|DATA|RET|CALL|JMP|JEQ|JNE|JLT|JGT|JLE|JGE)\b/g, '<span class="directive">$1</span>');
+      highlighted = highlighted.replace(/\b(MOVQ|MOVL|MOVW|MOVB|ADDQ|SUBQ|IMULQ|IDIVQ|XORQ|ANDQ|ORQ|CMPQ|SHLQ|SHRQ|NEGQ|NOTQ|SETEQ|SETNE|SETLT|SETGT|SETLE|SETGE|LEAQ|MOVBQSX|MOVBQZX|MOVWQSX|MOVWQZX|MOVLQSX|MOVLQZX)\b/g, '<span class="instruction">$1</span>');
+      highlighted = highlighted.replace(/\b(AX|BX|CX|DX|SI|DI|BP|SP|R8|R9|R10|R11|R12|R13|R14|R15|AL|BL|CL|DL)\b/g, '<span class="register">$1</span>');
+      highlighted = highlighted.replace(/\$(\d+|0x[0-9a-fA-F]+)/g, '<span class="value">$$$1</span>');
+      return highlighted;
+    })
+    .join('\n');
+}
+
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+// Initial compile
+setTimeout(compile, 100);
+</script>
+</body>
+</html>

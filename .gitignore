@@ -1,0 +1,5 @@
+*.exe
+*.o
+*.s
+_test_*/
+gocc.exe
