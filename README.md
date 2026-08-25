@@ -1,3 +1,5 @@
+[![Built with Grok](https://img.shields.io/badge/Built_with-Grok-000000?style=flat&logo=xai&logoColor=white)](https://grok.com)
+
 # gocc — C to Go Assembly Compiler
 
 A C compiler that translates a substantial subset of C23 into Go Plan 9 assembly (`.s` files), compatible with `go tool asm` and `go build`. Includes a standalone preprocessor (`goccpp`), a C runtime library (`gocrt`), 17 standard headers, and a web playground (`goccd`).
