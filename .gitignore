@@ -1,5 +1,22 @@
+# Compiled binaries and intermediate build outputs
 *.exe
 *.o
+*.obj
 *.s
+!runtime/gocrt/*.s
+*.i
+*.dll
+/gocc
+/goccpp
+/goccd
 _test_*/
-gocc.exe
+
+# Vendored / scratch test artifacts
+testdata/vendor/
+tests/.cache/
+*.a
+testdata/*_err.txt
+testdata/sqlite_*.txt
+testdata/games/*_err.txt
+testdata/gcc_err.txt
+testdata/pp_err.txt

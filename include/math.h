@@ -1,9 +1,4 @@
-// math.h — math functions (C99 §7.12)
-//
-// NOTE: gocc does not yet support floating-point types. These extern
-// declarations are provided for when float support is added. The Go
-// runtime wrappers exist in gocrt but calling them from C requires
-// float-capable codegen.
+// math.h — math functions (C99 §7.12 / C23)
 #ifndef MATH_H
 #define MATH_H
 
@@ -16,25 +11,42 @@ extern double cos(double x);
 extern double sin(double x);
 extern double tan(double x);
 
-// Hyperbolic functions (not yet implemented)
-// extern double cosh(double x);
-// extern double sinh(double x);
-// extern double tanh(double x);
+// Hyperbolic functions
+extern double cosh(double x);
+extern double sinh(double x);
+extern double tanh(double x);
 
 // Exponential and logarithmic functions
 extern double exp(double x);
 extern double log(double x);
 extern double log10(double x);
+extern double log2(double x);
+extern double ldexp(double x, int exp);
 
 // Power and absolute value functions
 extern double pow(double x, double y);
 extern double sqrt(double x);
+extern double cbrt(double x);
+extern double hypot(double x, double y);
 extern double fabs(double x);
 extern double fmod(double x, double y);
 
-// Nearest integer functions
+// Nearest integer & comparison functions
 extern double ceil(double x);
 extern double floor(double x);
+extern double trunc(double x);
+extern double round(double x);
+extern double fmax(double x, double y);
+extern double fmin(double x, double y);
+extern double copysign(double x, double y);
+
+// Classification
+extern int isnan(double x);
+extern int isinf(double x);
+extern int isfinite(double x);
+
+#define INFINITY (1.0 / 0.0)
+#define NAN      (0.0 / 0.0)
 
 // Constants
 #define M_E        2.71828182845904523536

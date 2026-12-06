@@ -1,250 +1,132 @@
-# gocc — C to Go Assembly Compiler
+# gocc — C Compiler for the Go Toolchain & Native x86-64
 
-A C compiler that translates a substantial subset of C23 into Go Plan 9 assembly (`.s` files), compatible with `go tool asm` and `go build`. Includes a standalone preprocessor (`goccpp`), a C runtime library (`gocrt`), 17 standard headers, and a web playground (`goccd`).
+A self-contained, production-ready C compiler written in pure Go supporting a broad subset of C23 & GNU C with **two full-featured backends**:
 
-Language, ABI, headers, and runtime contracts: [`SPEC.md`](./SPEC.md). Blockers and remaining gaps: [`INCOMPATIBLE.md`](./INCOMPATIBLE.md).
+1. **Go Toolchain Backend (`--go`)** — compiles C to Go Plan 9 **amd64 & arm64** ABI0 assembly paired with the race-safe `goc/runtime/gocrt` C runtime and automatic Go bridge generation. Build standalone static cross-platform executables in one command (`gocc --go app.c -o app.exe`, `gocc --go -target linux app.c -o app`, or **`gocc -target android app.c -o app_android`** for zero-NDK static Android ARM64 binaries!), or emit reusable Go packages (`-emit-go-pkg`) to statically link C libraries directly via `CGO_ENABLED=0 go build`.
+2. **Native x86-64 Backend (default)** — compiles C through the built-in preprocessor, lexer, parser, constant folder, native x86-64 code generator (Windows x64 / SysV AMD64 ABI), built-in x86-64 assembler (`asmx64`), built-in Unix `.a` static archiver (`internal/ar`, `gocc -ar rcs`), and built-in PE32+ (`pewrite`) & static Linux ELF64 (`elfwrite`) linkers with **zero external toolchain dependencies** (including `-static` pure-C syscall/kernel32 CRTs).
+
+Also includes a standalone preprocessor (`goccpp`), 29 standard headers (`include/`), minimal native Win32/graphics runtimes (`runtime/crt.c`, `runtime/miniray.c`), and an HTTP web playground (`goccd`).
+
+Language, ABI, headers, and runtime contracts: [`SPEC.md`](./SPEC.md). Remaining hard boundaries: [`INCOMPATIBLE.md`](./INCOMPATIBLE.md).
 
 ```
-  C source                    gocc                      Go Plan 9 assembly       Go toolchain
-  ──────────               ──────────▶       .s file     ──────────────▶       .exe
-  int add(int a, int b)    lex → parse →   TEXT ·add(SB)  go tool asm →     add.exe
-                           codegen         $frame-16...   go build
+  Go Toolchain mode (--go):
+  C source ──▶ goccpp ──▶ lex/parse/fold ──▶ Plan 9 asm (.s) + Go bridge ──▶ go build (+ gocrt)
+
+  Native mode (default):
+  C source ──▶ goccpp ──▶ lex/parse/fold ──▶ native x86-64 ──▶ asmx64 (.o) ──▶ pewrite (.exe) / elfwrite (ELF64)
 ```
 
 ## Feature Overview
 
 | Area | Status | Details |
 |------|--------|---------|
-| **Preprocessor** | ✅ `goccpp` | `#include`, object- and function-like `#define`, `#`/`##`, `#if`/`#elif`/`#ifdef`/`#ifndef`/`#else`/`#endif`, `#undef`, `#pragma once`, `#error`/`#warning`, `#line`, predefined macros, `__has_include`, `-I`/`-D` |
-| **Standard Headers** | ✅ 17 headers | `gocrt.h`, `stdlib.h`, `string.h`, `stdio.h`, `ctype.h`, `time.h`, `errno.h`, `limits.h`, `stddef.h`, `stdint.h`, `inttypes.h`, `math.h`, `assert.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `stdarg.h` |
-| **Runtime Library** | ✅ 130+ functions | `gocrt` package: memory, strings, FILE I/O, math, conversion, process, time, ctype |
-| **Types** | ✅ Full integer system | `int`, `char`, `short`, `long`, `long long`, `void`, `bool`, `unsigned`/`signed`, pointers `T*`, `void*` |
-| **Type Qualifiers** | ✅ No-ops | `const`, `volatile`, `restrict` (parsed and discarded) |
-| **Struct/Union** | ✅ | Full field offset tracking, `.` and `->` member access |
-| **Enum** | ✅ | Named constants, auto-increment, explicit values |
-| **Typedef** | ✅ | Type aliases resolved at parse time |
-| **Control Flow** | ✅ | `if`/`else`, `while`, `for`, `do`/`while`, `switch`/`case`/`default`, `break`, `continue`, `goto`, labels |
-| **Operators** | ✅ Full C precedence | Arithmetic, comparison, relational, logical, bitwise `&|^~`, shift `<<` `>>`, assignment (incl. compound `+=` `-=` `<<=` `>>=`), ternary `?:`, `sizeof`, subscript `[]`, member `.`/`->`, pre/post `++`/`--` |
-| **Arrays** | ✅ | `int arr[10]` parsed as pointer; `arr[i]` codegen via `base + index*8` |
-| **Indirect Calls** | ✅ | Function pointers via `CALL (CX)`; `bsearch`/`qsort` stubs in gocrt |
-| **Variadic** | ✅ | `...` in parameter lists; `printf` available in `<stdio.h>` |
-| **Cast Expressions** | ✅ | `(type)expr` with truncation/sign-extension |
-| **`auto` Deduction** | ✅ | Infers `int` from integers, `char*` from strings |
-| **`typeof` / `_Alignof`** | ✅ | Type inspection and alignment queries |
-| **Literals** | ✅ | Integer (dec/hex), string (escape sequences), char, `true`/`false`, `nullptr` |
-| **Extern** | ✅ | Declarations with `extern`; codegen maps to Go bridge functions |
-| **Static Assert** | ✅ | `_Static_assert` / `static_assert` with message in diagnostics |
-| **Function Specifiers** | ✅ No-ops | `inline`, `_Noreturn` (parsed and discarded) |
-| **Build Mode** | ✅ | `-buildmode default\|c-static` — `c-static` capitalizes Go symbols (not a DLL) |
-| **Error Messages** | ✅ | Source context with line number + caret: `foo.c:5:12` followed by source line and `^` |
-| **Playground** | ✅ | `goccd` web server at `:8080` with live C→asm compilation |
+| **Preprocessor** | ✅ `goccpp` + built-in | `#include`, `#include_next`, object/function/variadic `#define`, `#`/`##`, `__VA_OPT__`, `#if`/`#elif`/`#ifdef`/`#ifndef`/`#else`/`#endif` (incl. `?:` and char literals), `#undef`, `#pragma once`, `_Pragma(...)`, `#error`/`#warning`, `#line`, multi-line macro calls & comments, `__FILE_NAME__`, `__BASE_FILE__`, `__has_include`/`__has_attribute`/`__has_builtin`, `-I`/`-D` |
+| **Standard Headers** | ✅ 29 headers | `gocrt.h`, `stdlib.h`, `string.h`, `stdio.h`, `ctype.h`, `time.h`, `errno.h`, `limits.h`, `stddef.h`, `stdint.h`, `inttypes.h`, `math.h`, `float.h`, `stdbool.h`, `assert.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `stdarg.h`, `setjmp.h`, `signal.h`, `wchar.h`, `uchar.h`, `complex.h`, `stdbit.h`, `stdckdint.h`, `fenv.h`, `locale.h`, `miniray.h` |
+| **Go Toolchain Backend** | ✅ `--go` (`amd64` + `arm64`) | One-command `gocc --go app.c -o app.exe`, cross-compile to **`android/arm64`**, `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/arm64` with zero NDK, reusable static Go packages (`-emit-go-pkg`), Plan 9 ABI0 with `FUNCDATA` stackmaps + `gocrt.WarmStack()`, full `float`/`double` + `<math.h>`, variadic `printf`/`sprintf`/`snprintf`/`fprintf`/`sscanf`/`fscanf`, real `qsort`/`bsearch` callbacks (`call_amd64.s` + `call_arm64.s`), `va_start`/`va_arg`, `sret` structs, VLAs, `__int128`, `_Complex`, GNU `({ ... })`, hardware atomics (x86 `LOCK` / ARMv8 `LDAXR`/`STLXR`), `constructor`/`weak`, 150+ `gocrt` runtime functions |
+| **Native Backend & Static Linking** | ✅ Default | Windows x64 & SysV AMD64 ABI, Win64 callback-safe callee-saved register preservation, full `float`/`double` SSE2, dynamic stack VLAs, `va_start`/`va_arg`/`va_copy`, `sret` >8B struct pass/return, `__int128`, `_Complex`, GNU `({ ... })`, hardware `LOCK` atomics, `constructor`/`weak`, per-TU `static` symbol scoping, built-in `asmx64` assembler, built-in Unix `.a` archiver (`gocc -ar rcs`) with selective member resolution, `-static` pure-C CRTs (`linux_crt.c` syscalls / `crt.c` kernel32-only), PE32+ (`pewrite`) and ELF64 (`elfwrite`) linkers |
+| **Types** | ✅ | `int`, `char`, `short`, `long`, `long long`, `__int128`, `unsigned __int128`, `float`, `double`, `float _Complex`, `double _Complex`, `void`, `bool`/`_Bool`, `unsigned`/`signed`, pointers `T*`, `void*`, fixed arrays, VLAs, `_BitInt(N)` (N ≤ 64), wide strings `L""`/`u""`/`U""`/`u8""` |
+| **Struct / Union / Enum** | ✅ | Field alignment & padding, `__attribute__((packed\|aligned))`, comma-separated fields, packed bit-fields, `> 8`-byte struct pass/copy/return (`sret`), C23 fixed-underlying-type enums (`enum E : unsigned char`), `typedef` |
+| **Control Flow** | ✅ | `if`/`else`, `while`, `for` (block-scoped init), `do`/`while`, `switch`/`case`/`default` (single-eval, fallthrough, `break`), `break`, `continue`, `goto`, function-scoped labels |
+| **Operators & Builtins** | ✅ | Full C precedence, constant folding, signed/unsigned `/` `%`, signed/unsigned comparisons & shifts, short-circuit `&&`/`||`, bitwise `&\|^~`, single-eval compound assignments (`+=`..`>>=`), pointer arithmetic (`p+n`, `p2-p1`), ternary `?:`, `sizeof` (incl. runtime VLA), `_Alignof`, compound literals `(T){...}`, `_Generic`, `__builtin_constant_p`, `__builtin_popcount`/`ctz`/`clz`/`ffs`/`bswap*`/`*_overflow`, hardware `LOCK` `__sync_*`/`__atomic_*` |
+| **Playground** | ✅ `goccd` | Web UI at `:8080` with Go Plan 9 & Native x86-64 target selector, sandboxed preprocessing, request limits, and graceful shutdown |
 
 ## Quick Start
 
+### 1. Build the tools
+
 ```bash
-# Build the tools
 go build -o gocc.exe ./cmd/gocc/
 go build -o goccpp.exe ./cmd/goccpp/
+go build -o goccd.exe ./cmd/goccd/
+```
 
-# Write a C program
-cat > hello.c << ENDC
+(On Linux/macOS omit `.exe`.)
+
+### 2. Compile and run a C program using the Go toolchain (`--go`)
+
+```c
+// hello.c
+#include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
-extern void print_int(int x);
+int cmp(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b;
+}
 
-int main(void) {
-    int *p = malloc(100);
-    if (p != NULL) {
-        print_int(42);
-        free(p);
-    }
+int main(int argc, char **argv) {
+    int a[4] = { 40, 10, 30, 20 };
+    qsort(a, 4, sizeof(int), cmp);
+    printf("sorted=%d,%d sqrt(81)=%.1f argc=%d\n", a[0], a[3], sqrt(81.0), argc);
     return 0;
 }
-ENDC
+```
 
-# Preprocess, compile, assemble, link, run
-goccpp -I include hello.c -o hello_pp.c
-gocc hello_pp.c -o hello.s
-
-cat > main.go << ENDGO
-package main
-
-import _ "goc/runtime/gocrt"
-
-func print_int(x int64)
-func gocrt_print_int(x int64) { println(x) }
-
-func main() { main() }
-func main() {}
-ENDGO
-
-go build -o hello.exe main.go hello.s
+```bash
+# One-command build using Go toolchain + gocrt:
+./gocc.exe --go hello.c -o hello.exe
 ./hello.exe
-# Output: 42
+# Output: sorted=10,40 sqrt(81)=9.0 argc=1
+
+# Cross-compile C to a standalone Linux amd64 binary directly from Windows:
+./gocc.exe --go -target linux hello.c -o hello_linux
 ```
 
-## Usage
-
-### gocc — C Compiler
+Or emit `.s` + Go bridge to embed inside your own Go package:
 
 ```bash
-gocc input.c               # → input.s
-gocc input.c -o output.s   # → output.s
-gocc -buildmode c-static input.c -o output.s  # Go-exported names; still static .s, not a DLL
-gocc file1.c file2.c       # concatenate → file1.s
+./gocc.exe --go -emit-go-bridge bridge.go -pkg mypkg hello.c -o hello_amd64.s
 ```
 
-### goccpp — Standalone Preprocessor
+### 3. Compile and run with the zero-dependency Native x86-64 backend
 
 ```bash
-goccpp -I include input.c          # stdout
-goccpp -I include -o out.c input.c # → out.c
-goccpp -DDEBUG=1 input.c           # define macros
-goccpp input.c | gocc              # pipe straight to compiler
+./gocc.exe hello.c -o hello_native.exe
+./hello_native.exe
+
+# Separate compilation with relocatable .o objects:
+./gocc.exe -c math_helpers.c -o math_helpers.o
+./gocc.exe -c main.c -o main.o
+./gocc.exe main.o math_helpers.o -o app.exe
+
+# Static Linux ELF64 executable (built-in elfwrite linker):
+./gocc.exe -target linux pure.c -o pure_linux
 ```
 
-### Full Build Pipeline
+## CLI Usage
+
+### `gocc` — C Compiler
 
 ```bash
-goccpp -I include source.c | gocc | go tool asm   # all at once
+gocc --go app.c -o app.exe                   # compile & link via Go toolchain + gocrt
+gocc --go -target linux app.c -o app         # cross-compile C to Linux amd64 ELF
+gocc -target android app.c -o app_android    # cross-compile C to static Android ARM64 (zero NDK!)
+gocc -target linux -arch arm64 app.c -o app  # cross-compile C to Linux ARM64 (or darwin/windows arm64)
+gocc --go -emit-go-pkg ./clib -pkg clib a.c  # emit reusable static Go library package
+gocc --go -emit-go-bridge b.go a.c -o a.s    # emit Plan 9 assembly + Go bridge
+gocc input.c -o app.exe                      # native x86-64 executable (Windows PE32+)
+gocc -static input.c -o app.exe              # zero-msvcrt Windows PE (kernel32-only)
+gocc -target linux -static input.c -o app    # zero-glibc static Linux x86-64 ELF64
+gocc -c a.c -o a.o && gocc -ar rcs lib.a a.o # build Unix static .a archive
+gocc main.c lib.a -o app.exe                 # selective static archive linking
+gocc -subsystem gui game.c -o game.exe       # Windows GUI subsystem
+goccpp -I include a.c | gocc --go -o -       # pipe preprocessed C from stdin
 ```
 
-### goccd — Web Playground
+### `goccpp` — Standalone Preprocessor
 
 ```bash
-goccd                              # serves on :8080
-goccd -addr :9090 -open            # different port, auto-open browser
+goccpp -I include input.c               # stdout
+goccpp -I include -o out.i input.c      # write to file
+goccpp -DDEBUG=1 input.c                # define macro
 ```
 
-## Architecture
+### `goccd` — Web Playground
 
-```
-C source
-    │
-    ▼
-┌─────────────────┐     ┌──────────────────────────┐
-│   goccpp        │     │     gocc                  │
-│  (preprocessor) │──▶  │  ┌─────────────────┐      │
-│  - #include     │     │  │  LEXER (lexer.go)│      │
-│  - #define      │     │  │  hand-written,   │      │
-│  - #ifndef/#endif│    │  │  rune-based       │      │
-│  - token subst  │     │  └──────┬──────────┘      │
-└─────────────────┘     │         │ tokens            │
-                        │  ┌──────▼──────────┐      │
-                        │  │ PARSER (parser.go│      │
-                        │  │  + ast.go)       │      │
-                        │  │ recursive descent│      │
-                        │  └──────┬──────────┘      │
-                        │         │ AST               │
-                        │  ┌──────▼───────────┐     │
-                        │  │ CODEGEN (codegen.go)   │
-                        │  │ Go Plan 9 assembly     │
-                        │  └──────┬───────────┘     │
-                        └─────────┼─────────────────┘
-                                  │ .s file (Plan 9 assembly)
-                                  ▼
-                      ┌───────────────────────────┐
-                      │   Go toolchain            │
-                      │   go tool asm → .o        │
-                      │   go build (links gocrt)  │
-                      └────────────┬──────────────┘
-                                   │ .exe
-                                   ▼
-                                 Output
-
-  Runtime library:
-  ┌──────────────────────────────────────────┐
-  │  goc/runtime/gocrt       │
-  │  malloc, free, strlen, fopen, printf...    │
-  │  printf, putchar, memset, memcpy, atoi,   │
-  │  exit, abs, rand, sqrt, sin, cos, pow...   │
-  └──────────────────────────────────────────┘
-```
-
-## Runtime Library (`gocrt`)
-
-Import with `import _ "goc/runtime/gocrt"` (blank import) in your Go main package.
-
-| Category | Functions |
-|----------|-----------|
-| **I/O convenience** | `print_int`, `print_str`, `print_hex` |
-| **Heap memory** | `malloc`, `free`, `calloc`, `realloc`, `strdup`, `strndup` |
-| **Memory operations** | `memset`, `memcpy`, `memmove`, `memcmp`, `memchr` |
-| **String operations** | `strlen`, `strnlen`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strcmp`, `strncmp`, `strcasecmp`, `strchr`, `strrchr`, `strstr`, `strtok`, `strspn`, `strcspn`, `strpbrk`, `strerror` |
-| **stdio** | `putchar`, `getchar`, `puts`, `printf`/`sprintf`/`snprintf`/`fprintf`/`sscanf`, `fopen`/`fclose`/`fread`/`fwrite`/`fgetc`/`fputc`/`fgets`/`fputs`/`ungetc`/`feof`/`ferror`/`clearerr`/`fflush`/`rewind`/`fseek`/`ftell`, `perror`, `remove`, `rename` |
-| **Number conversion** | `atoi`, `atol`, `atoll`, `strtol`, `strtoul`, `strtoll`, `strtoull` |
-| **Integer math** | `abs`, `labs`, `llabs`, `div`, `ldiv`, `lldiv` |
-| **Math (float64)** | `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`, `floor`, `ceil`, `fabs`, `fmod` |
-| **Random** | `rand`, `srand` |
-| **ctype.h** | `isalpha`, `isdigit`, `isspace`, `isalnum`, `isupper`, `islower`, `isxdigit`, `isprint`, `isgraph`, `iscntrl`, `ispunct`, `isblank`, `toupper`, `tolower` |
-| **Process / env** | `exit`, `abort`, `getenv`, `system` |
-| **Time** | `time`, `localtime`, `gmtime`, `mktime`, `asctime`, `ctime` |
-| **errno** | `__errno_location`, `strerror` |
-
-### Calling Go Functions from C
-
-Every C function that calls a Go runtime function must have a corresponding **Go wrapper function** in the same package as your `main()` function. The codegen emits `CALL ·gocrt_funcname(SB)`, so you need:
-
-```go
-func gocrt_malloc(size int64) int64
-func gocrt_printf(s int64) int64
-```
-
-These forward to the actual runtime via Go's linker. Alternatively, write forwarding wrappers:
-
-```go
-func gocrt_malloc(size int64) int64 { return gocrt.Malloc(size) }
-```
-
-See `runtime/gocrt/gocrt.go` for all available functions and their signatures.
-
-## Standard Headers
-
-17 headers in `include/`:
-
-| Header | Provides |
-|--------|----------|
-| `gocrt.h` | Master header (includes all below) |
-| `stddef.h` | `size_t`, `ptrdiff_t`, `NULL` |
-| `stdint.h` | `int8_t`, `uint64_t`, `intptr_t`, `INT64_C()`, limit constants |
-| `inttypes.h` | `PRIdN`/`PRIuN`/`SCNdN` format macros, `imaxdiv_t` |
-| `stdlib.h` | All memory, conversion, math, process functions |
-| `string.h` | All string/memory functions |
-| `stdio.h` | FILE I/O, `printf`/`sprintf`/`snprintf`/`fprintf`/`sscanf` |
-| `math.h` | Math function externs, constants `M_PI`, `M_E` (float ABI blocked) |
-| `ctype.h` | Classification and case conversion |
-| `time.h` | `time_t`, `struct tm`, `time`/`localtime`/`gmtime`/`mktime`/`asctime`/`ctime` |
-| `assert.h` | `assert` |
-| `stdalign.h` | `alignas` / `alignof` |
-| `stdnoreturn.h` | `noreturn` |
-| `iso646.h` | Alternative operator macros |
-| `stdarg.h` | `va_list` macros (intrinsics not implemented) |
-| `errno.h` | `__errno_location()`, `errno` macro, 30+ error codes |
-| `limits.h` | Type size/min/max constants |
-
-## Calling Convention
-
-The generated assembly uses Go's **ABI0** (stack-based) calling convention on amd64:
-
-- All values passed as 64-bit on the stack (`MOVQ AX, 0(SP)`)
-- Return value in `AX`, stored to `r+argsize(FP)`
-- FP-relative addressing for arguments
-- SP-relative addressing for locals and temporaries
-- Frame size in TEXT directive, SP adjusted in prologue
-
-### Generated Assembly Layout
-
-```
-TEXT ·funcname(SB), $frame-N       // N = 8 * param_count
-    // Copy args from FP to local slots
-    MOVQ  name+0(FP), AX
-    MOVQ  AX, localOff(SP)
-
-    ... function body ...
-
-epilogue_funcname:
-    MOVQ AX, r+argsize(FP)         // store return value
-    RET
+```bash
+goccd                                   # serves on :8080
+goccd -addr :9090 -open                 # custom port, auto-open browser
 ```
 
 ## Project Structure
@@ -252,99 +134,52 @@ epilogue_funcname:
 ```
 goc/
 ├── cmd/
-│   ├── gocc/
-│   │   └── main.go              # C compiler CLI
-│   ├── goccd/
-│   │   ├── main.go              # Web playground server
-│   │   └── static/
-│   │       └── index.html        # Playground UI
-│   └── goccpp/
-│       └── main.go              # Preprocessor CLI
+│   ├── gocc/            # C compiler CLI (--go Go-toolchain + native) & tests
+│   ├── goccd/           # Web playground server & tests
+│   └── goccpp/          # Standalone preprocessor CLI & tests
 ├── internal/
-│   ├── lexer/
-│   │   └── lexer.go             # C tokenizer (hand-written, rune-based)
-│   ├── parser/
-│   │   ├── ast.go               # AST node definitions (30+ node types)
-│   │   └── parser.go            # Recursive descent parser (40+ parse methods)
-│   ├── codegen/
-│   │   └── codegen.go           # Go Plan 9 assembly generator
-│   └── preprocessor/
-│       └── preprocessor.go      # Standalone preprocessor engine
+│   ├── ar/              # Standard Unix static archive (.a) reader/writer
+│   ├── lexer/           # Hand-written C tokenizer (wide strings, imag, __int128, C23)
+│   ├── preprocessor/    # C preprocessor engine
+│   ├── parser/          # Recursive descent parser, typed AST, constant folder (fold.go) & TU scoping (tu.go)
+│   ├── codegen/         # Go Plan 9 amd64 & arm64 (codegen.go, arm64_gen.go, gowrap.go) & Native x86-64 (native.go)
+│   ├── asmx64/          # Built-in x86-64 AT&T assembler & selective .o/.a linker
+│   ├── pewrite/         # Built-in Windows PE32+ executable linker (with constructor dispatch)
+│   └── elfwrite/        # Built-in static Linux x86-64 ELF64 executable linker
 ├── runtime/
-│   └── gocrt/
-│       ├── gocrt.go             # C runtime (heap, strings, stdio, math, …)
-│       ├── gocrt_libc.go        # FILE*, extra string/ctype/time/env
-│       ├── gocrt_unix.go        # Unix-specific (mmap, ioctl)
-│       └── gocrt_windows.go     # Windows-specific (VirtualAlloc, DeviceIoControl)
-├── include/
-│   ├── gocrt.h                  # Master header
-│   ├── stdint.h                 # Fixed-width integer types (C99 §7.18)
-│   ├── inttypes.h               # Format macros (C99 §7.8)
-│   ├── math.h                   # Math declarations (C99 §7.12)
-│   ├── stdlib.h, string.h, ...  # Standard C headers
-│   └── ...
-├── test_gocrt/
-│   ├── main.go                  # Integration test wrapper
-│   ├── main_test.go             # Go test suite (assembles + runs C code)
-│   └── cases/
-│       ├── test_integration.c   # Main integration test
-│       ├── test_buildmode.c     # -buildmode default / c-static name test
-│       ├── test_extern.c        # External linkage test
-│       └── test_correctness.c   # Recursion, char arrays, signedness
-├── .todo/                        # Archived implementation plans
-├── go.mod
-├── LICENSE                       # MIT (Xyzzy Apps)
-├── README.md
-├── SPEC.md                       # Language, ABI, headers, runtime
-└── INCOMPATIBLE.md               # ABI blockers and remaining gaps
+│   ├── crt.c            # Kernel32-only static Windows CRT (-static)
+│   ├── linux_crt.c      # Direct-syscall static Linux x86-64 CRT (-static)
+│   ├── win_compat.c     # On-demand C99 snprintf/vsnprintf shim for legacy msvcrt.dll
+│   ├── miniray.c        # Minimal Win32 GDI graphics runtime
+│   └── gocrt/           # Go C runtime library (150+ functions + call_amd64.s + call_arm64.s)
+├── include/             # 29 standard C99/C11/C23 & runtime headers
+├── tests/               # Comprehensive conformance, library, Win32, static-link & ARM64 test suite
+│   ├── harness/         # Shared differential runner (--go vs native vs gcc), LLVM-style lit runner, fetch CLI
+│   ├── std/             # C99/C11/C23 language conformance & lit diagnostic tests
+│   ├── libc/            # Standard library conformance tests (stdio, stdlib, string, math, ctype, time, wchar)
+│   ├── compat/          # Standard compiler suite runners (c-testsuite, TCC tests2, GCC c-torture, LLVM, musl)
+│   ├── vendor/          # Curated offline subsets: BearSSL (MIT), c-testsuite, TCC tests2, GCC c-torture, LLVM
+│   ├── staticlink/      # Multi-TU static scoping, .a selective archiving, -emit-go-pkg, -static CRT tests
+│   ├── win32ui/         # Headless Win32 WndProc callback & GDI DIB pixel readback tests
+│   ├── libs/            # Real-world C library tests (BearSSL, Mbed TLS, libcurl, SQLite, raylib, SDL2, GLFW, Lua, nghttp3, miniaudio, tbox)
+│   └── arm64/           # Cross-platform Android/Linux/macOS/Windows ARM64 & BearSSL Android build tests
+├── test_gocrt/          # End-to-end Go toolchain compile + link + execute test suite
+├── .github/workflows/   # CI workflow (Windows + Linux)
+├── SPEC.md              # Language, ABI, headers, and runtime specification
+└── INCOMPATIBLE.md      # Remaining hard boundaries
 ```
 
-## Codebase Metrics
-
-| Metric | Value |
-|--------|-------|
-| Total Go LOC | ~6,900 |
-| Source files | 20 `.go`, 12 `.h`, 3 `.c` |
-| Test coverage | Lexer 85%, Parser 72%, Codegen 75% |
-| Runtime functions | 130+ |
-
-## Current Gaps
-
-See [`INCOMPATIBLE.md`](./INCOMPATIBLE.md) for ABI blockers and the remaining catalog. Highlights:
-
-| Area | Still open |
-|------|------------|
-| Language | Bit-fields, `_Generic`, `constexpr` eval, wide literals, `__int128`, statement expressions, `va_arg` |
-| Float | Entire float ABI (blocks `%f`, hex floats, calling `math.h` from C) |
-| Preprocessor | `_Pragma`, `#include_next`, `__VA_OPT__` |
-| Extensions | `weak`, `constructor`/`destructor`, extended `asm`, atomics builtins |
-| Codegen | Constant folding, `aligned(N)` in `GLOBL`, amd64-only |
-| Tests / tooling | No `goccd` tests, no CI, sparse negative parse tests |
-
-## Getting Started for Contributors
+## Development & Verification
 
 ```bash
-# Build from this repo
-cd goc
-go build -o gocc.exe ./cmd/gocc/
-go build -o goccpp.exe ./cmd/goccpp/
-go build -o goccd.exe ./cmd/goccd/
+# Static analysis (Windows & Linux)
+go vet ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
 
-# Run unit tests (lexer, parser, codegen)
-go test -v -cover ./internal/...
-
-# Run integration tests (compile C → asm → link → run)
-cd test_gocrt
-go test -v -timeout 120s
+# Full test suite with race detector (includes Go-toolchain & Native PE E2E execution tests)
+go test -race -count=1 ./...
 ```
-
-## Similar Projects
-
-- [gorse-io/goat](https://github.com/gorse-io/goat) — C to Go assembly transpiler
-- [MKAbdElrahman/cingo](https://github.com/MKAbdElrahman/cingo) — minimal C compiler in Go
-- [goccy/wasm2go](https://github.com/goccy/wasm2go) — WebAssembly to Go + Plan 9 assembly
-- [tinycc](https://repo.or.cz/tinycc.git) — Tiny C compiler (the original inspiration)
 
 ## License
 
-MIT
+MIT — Copyright (c) 2026 Xyzzy Apps.

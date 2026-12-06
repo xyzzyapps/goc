@@ -18,12 +18,16 @@
 package gocrt
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -44,7 +48,10 @@ type allocation struct {
 	pin  *runtime.Pinner
 }
 
-var heap = make(map[int64]*allocation)
+var (
+	heapMu sync.Mutex
+	heap   = make(map[int64]*allocation)
+)
 
 // Malloc allocates size bytes of uninitialized storage.
 // C name: malloc
@@ -56,7 +63,9 @@ func Malloc(size int64) int64 {
 	p := &runtime.Pinner{}
 	p.Pin(&buf[0])
 	ptr := int64(uintptr(unsafe.Pointer(&buf[0])))
+	heapMu.Lock()
 	heap[ptr] = &allocation{buf: buf, pin: p}
+	heapMu.Unlock()
 	return ptr
 }
 
@@ -66,9 +75,14 @@ func Free(ptr int64) {
 	if ptr == 0 {
 		return
 	}
-	if a, ok := heap[ptr]; ok {
-		a.pin.Unpin()
+	heapMu.Lock()
+	a, ok := heap[ptr]
+	if ok {
 		delete(heap, ptr)
+	}
+	heapMu.Unlock()
+	if ok {
+		a.pin.Unpin()
 	}
 }
 
@@ -84,7 +98,9 @@ func Calloc(nmemb, size int64) int64 {
 	p := &runtime.Pinner{}
 	p.Pin(&buf[0])
 	ptr := int64(uintptr(unsafe.Pointer(&buf[0])))
+	heapMu.Lock()
 	heap[ptr] = &allocation{buf: buf, pin: p}
+	heapMu.Unlock()
 	// Already zeroed by Go's make()
 	return ptr
 }
@@ -99,22 +115,21 @@ func Realloc(ptr int64, size int64) int64 {
 		Free(ptr)
 		return 0
 	}
+	heapMu.Lock()
 	a, ok := heap[ptr]
 	if !ok {
+		heapMu.Unlock()
 		return 0 // invalid pointer
 	}
-	oldSize := int64(len(a.buf))
 	newBuf := make([]byte, size)
 	p := &runtime.Pinner{}
 	p.Pin(&newBuf[0])
 	copy(newBuf, a.buf)
-	a.pin.Unpin()
 	delete(heap, ptr)
 	newPtr := int64(uintptr(unsafe.Pointer(&newBuf[0])))
 	heap[newPtr] = &allocation{buf: newBuf, pin: p}
-	if size > oldSize {
-		// Zero the extra space (already zeroed by make)
-	}
+	heapMu.Unlock()
+	a.pin.Unpin()
 	return newPtr
 }
 
@@ -130,7 +145,9 @@ func Strdup(s int64) int64 {
 	p.Pin(&buf[0])
 	copy(buf, rawMemory(s, n+1))
 	ptr := int64(uintptr(unsafe.Pointer(&buf[0])))
+	heapMu.Lock()
 	heap[ptr] = &allocation{buf: buf, pin: p}
+	heapMu.Unlock()
 	return ptr
 }
 
@@ -138,13 +155,28 @@ func Strdup(s int64) int64 {
 // Memory operations
 // ---------------------------------------------------------------------------
 
+// ptrFromAddr converts a pinned C memory address (passed as int64 across the
+// Plan 9 ABI0 boundary) into an unsafe.Pointer.
+func ptrFromAddr(addr int64) unsafe.Pointer {
+	u := uintptr(addr)
+	return *(*unsafe.Pointer)(unsafe.Pointer(&u))
+}
+
 // rawMemory returns a byte slice referencing memory at the given address.
 // The length is n bytes. THIS IS UNSAFE — caller must ensure bounds.
 func rawMemory(addr int64, n int64) []byte {
-	if n <= 0 {
+	if n <= 0 || addr == 0 {
 		return nil
 	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(uintptr(addr))), n)
+	return unsafe.Slice((*byte)(ptrFromAddr(addr)), n)
+}
+
+func readI64(addr int64) int64 {
+	return int64(binary.LittleEndian.Uint64(rawMemory(addr, 8)))
+}
+
+func writeI64(addr int64, v int64) {
+	binary.LittleEndian.PutUint64(rawMemory(addr, 8), uint64(v))
 }
 
 // Memset fills the first n bytes of memory at dst with the byte value c.
@@ -215,7 +247,7 @@ func Strlen(s int64) int64 {
 	if s == 0 {
 		return 0
 	}
-	ptr := unsafe.Pointer(uintptr(s))
+	ptr := ptrFromAddr(s)
 	i := int64(0)
 	for *(*byte)(unsafe.Add(ptr, i)) != 0 {
 		i++
@@ -241,10 +273,10 @@ func Strncpy(dst, src, n int64) int64 {
 	if srclen >= n {
 		copy(rawMemory(dst, n), rawMemory(src, n))
 	} else {
-		copy(rawMemory(dst, srclen), rawMemory(src, srclen))
-		// Pad remaining with zeros
+		dstMem := rawMemory(dst, n)
+		copy(dstMem[:srclen], rawMemory(src, srclen))
 		for i := srclen; i < n; i++ {
-			*(*byte)(unsafe.Pointer(uintptr(dst) + uintptr(i))) = 0
+			dstMem[i] = 0
 		}
 	}
 	return dst
@@ -267,17 +299,17 @@ func Strncat(dst, src, n int64) int64 {
 	if srcLen > n {
 		srcLen = n
 	}
-	copy(rawMemory(dst+dstLen, srcLen), rawMemory(src, srcLen))
-	// Null-terminate
-	*(*byte)(unsafe.Pointer(uintptr(dst) + uintptr(dstLen+srcLen))) = 0
+	out := rawMemory(dst+dstLen, srcLen+1)
+	copy(out[:srcLen], rawMemory(src, srcLen))
+	out[srcLen] = 0
 	return dst
 }
 
 // Strcmp compares two null-terminated strings.
 // C name: strcmp
 func Strcmp(a, b int64) int64 {
-	pa := unsafe.Pointer(uintptr(a))
-	pb := unsafe.Pointer(uintptr(b))
+	pa := ptrFromAddr(a)
+	pb := ptrFromAddr(b)
 	for {
 		ca := *(*byte)(pa)
 		cb := *(*byte)(pb)
@@ -298,8 +330,8 @@ func Strncmp(a, b, n int64) int64 {
 	if n <= 0 {
 		return 0
 	}
-	pa := unsafe.Pointer(uintptr(a))
-	pb := unsafe.Pointer(uintptr(b))
+	pa := ptrFromAddr(a)
+	pb := ptrFromAddr(b)
 	for i := int64(0); i < n; i++ {
 		ca := *(*byte)(pa)
 		cb := *(*byte)(pb)
@@ -318,7 +350,7 @@ func Strncmp(a, b, n int64) int64 {
 // Strchr finds the first occurrence of c in string s.
 // C name: strchr
 func Strchr(s, c int64) int64 {
-	ptr := unsafe.Pointer(uintptr(s))
+	ptr := ptrFromAddr(s)
 	for {
 		ch := *(*byte)(ptr)
 		if ch == byte(c) {
@@ -345,11 +377,12 @@ func Strstr(haystack, needle int64) int64 {
 	if hayLen < needleLen {
 		return 0
 	}
-	hp := unsafe.Pointer(uintptr(haystack))
+	hp := ptrFromAddr(haystack)
+	np := ptrFromAddr(needle)
 	for i := int64(0); i <= hayLen-needleLen; i++ {
 		match := true
 		for j := int64(0); j < needleLen; j++ {
-			if *(*byte)(unsafe.Add(hp, i+j)) != *(*byte)(unsafe.Add(unsafe.Pointer(uintptr(needle)), j)) {
+			if *(*byte)(unsafe.Add(hp, i+j)) != *(*byte)(unsafe.Add(np, j)) {
 				match = false
 				break
 			}
@@ -386,11 +419,27 @@ func Puts(s int64) int64 {
 }
 
 // Printf formats and prints to stdout, returning the number of bytes written.
-// Supports: %d %i %u %o %x %X %s %c %p %ld %lld %zu %%
+// Supports integer, float (%f/%F/%e/%E/%g/%G/%a/%A), string, char, pointer, flags, width, precision.
 func Printf(format int64, args ...int64) int64 {
 	out := formatC(format, args)
 	os.Stdout.WriteString(out)
 	return int64(len(out))
+}
+
+func readArgsSlice(nargs, argsPtr int64) []int64 {
+	if nargs <= 0 || argsPtr == 0 {
+		return nil
+	}
+	out := make([]int64, nargs)
+	for i := int64(0); i < nargs; i++ {
+		out[i] = readI64(argsPtr + i*8)
+	}
+	return out
+}
+
+// PrintfV is the fixed-arity ABI0 variadic entry point for C printf calls.
+func PrintfV(format, nargs, argsPtr int64) int64 {
+	return Printf(format, readArgsSlice(nargs, argsPtr)...)
 }
 
 // Sprintf writes formatted output to dest (must be large enough).
@@ -398,9 +447,44 @@ func Sprintf(dest int64, format int64, args ...int64) int64 {
 	return writeFormatted(dest, -1, format, args)
 }
 
+// SprintfV is the fixed-arity ABI0 variadic entry point for C sprintf calls.
+func SprintfV(dest, format, nargs, argsPtr int64) int64 {
+	return Sprintf(dest, format, readArgsSlice(nargs, argsPtr)...)
+}
+
 // Snprintf writes at most n-1 bytes plus NUL to dest.
 func Snprintf(dest, n, format int64, args ...int64) int64 {
 	return writeFormatted(dest, n, format, args)
+}
+
+// SnprintfV is the fixed-arity ABI0 variadic entry point for C snprintf calls.
+func SnprintfV(dest, n, format, nargs, argsPtr int64) int64 {
+	return Snprintf(dest, n, format, readArgsSlice(nargs, argsPtr)...)
+}
+
+// FprintfV is the fixed-arity ABI0 variadic entry point for C fprintf calls.
+func FprintfV(fp, format, nargs, argsPtr int64) int64 {
+	return Fprintf(fp, format, readArgsSlice(nargs, argsPtr)...)
+}
+
+// SscanfV is the fixed-arity ABI0 variadic entry point for C sscanf calls.
+func SscanfV(s, format, nargs, argsPtr int64) int64 {
+	return Sscanf(s, format, readArgsSlice(nargs, argsPtr)...)
+}
+
+// FscanfV is the fixed-arity ABI0 variadic entry point for C fscanf calls.
+func FscanfV(fp, format, nargs, argsPtr int64) int64 {
+	return Fscanf(fp, format, readArgsSlice(nargs, argsPtr)...)
+}
+
+// Scanf scans from stdin according to format.
+func Scanf(format int64, args ...int64) int64 {
+	return Fscanf(StdinFD, format, args...)
+}
+
+// ScanfV is the fixed-arity ABI0 variadic entry point for C scanf calls.
+func ScanfV(format, nargs, argsPtr int64) int64 {
+	return Fscanf(StdinFD, format, readArgsSlice(nargs, argsPtr)...)
 }
 
 func writeFormatted(dest, n, format int64, args []int64) int64 {
@@ -424,12 +508,38 @@ func writeFormatted(dest, n, format int64, args []int64) int64 {
 	return full
 }
 
+// WarmStack pre-grows the current goroutine stack to >=128 KB before entering
+// compiled C code. This prevents Go's runtime from copying and relocating the
+// goroutine stack while C code passes raw stack buffer addresses (as int64) to
+// gocrt functions such as sprintf, sscanf, fgets, or fread.
+func WarmStack() {
+	warmStackRec(64)
+}
+
+//go:noinline
+func warmStackRec(n int) int {
+	var pad [2048]byte
+	pad[0] = byte(n)
+	if n <= 0 {
+		return int(pad[0])
+	}
+	return int(pad[0]) + warmStackRec(n-1)
+}
+
 func formatC(format int64, args []int64) string {
 	if format == 0 {
 		return ""
 	}
 	fstr := cString(format)
 	argIdx := 0
+	nextArg := func() int64 {
+		if argIdx < len(args) {
+			v := args[argIdx]
+			argIdx++
+			return v
+		}
+		return 0
+	}
 	var b strings.Builder
 	for i := 0; i < len(fstr); i++ {
 		if fstr[i] != '%' || i+1 >= len(fstr) {
@@ -441,16 +551,42 @@ func formatC(format int64, args []int64) string {
 			b.WriteByte('%')
 			continue
 		}
+		var flags strings.Builder
 		for i < len(fstr) && (fstr[i] == '-' || fstr[i] == '+' || fstr[i] == ' ' || fstr[i] == '#' || fstr[i] == '0') {
+			flags.WriteByte(fstr[i])
 			i++
 		}
-		for i < len(fstr) && fstr[i] >= '0' && fstr[i] <= '9' {
+		width := ""
+		if i < len(fstr) && fstr[i] == '*' {
+			w := nextArg()
+			if w < 0 {
+				flags.WriteByte('-')
+				w = -w
+			}
+			width = strconv.FormatInt(w, 10)
 			i++
-		}
-		if i < len(fstr) && fstr[i] == '.' {
-			i++
+		} else {
+			wStart := i
 			for i < len(fstr) && fstr[i] >= '0' && fstr[i] <= '9' {
 				i++
+			}
+			width = fstr[wStart:i]
+		}
+		prec := ""
+		if i < len(fstr) && fstr[i] == '.' {
+			i++
+			if i < len(fstr) && fstr[i] == '*' {
+				p := nextArg()
+				if p >= 0 {
+					prec = "." + strconv.FormatInt(p, 10)
+				}
+				i++
+			} else {
+				pStart := i
+				for i < len(fstr) && fstr[i] >= '0' && fstr[i] <= '9' {
+					i++
+				}
+				prec = "." + fstr[pStart:i]
 			}
 		}
 		lenMod := ""
@@ -472,7 +608,7 @@ func formatC(format int64, args []int64) string {
 					lenMod = "l"
 					i++
 				}
-			case 'z', 't', 'j':
+			case 'L', 'z', 't', 'j':
 				lenMod = string(fstr[i])
 				i++
 			}
@@ -483,32 +619,72 @@ func formatC(format int64, args []int64) string {
 		spec := fstr[i]
 		val := int64(0)
 		if spec != '%' {
-			if argIdx < len(args) {
-				val = args[argIdx]
-				argIdx++
-			}
+			val = nextArg()
+		}
+		is64 := lenMod == "l" || lenMod == "ll" || lenMod == "z" || lenMod == "t" || lenMod == "j"
+		goSpec := func(verb byte) string {
+			return "%" + flags.String() + width + prec + string(verb)
 		}
 		switch spec {
 		case 'd', 'i':
-			b.WriteString(fmt.Sprintf("%d", val))
+			var sv int64
+			switch lenMod {
+			case "hh":
+				sv = int64(int8(val))
+			case "h":
+				sv = int64(int16(val))
+			case "l", "ll", "z", "t", "j":
+				sv = val
+			default:
+				sv = int64(int32(val))
+			}
+			b.WriteString(fmt.Sprintf(goSpec('d'), sv))
 		case 'u':
-			b.WriteString(fmt.Sprintf("%d", uint64(val)))
-		case 'o':
-			b.WriteString(fmt.Sprintf("%o", uint64(val)))
-		case 'x':
-			b.WriteString(fmt.Sprintf("%x", uint64(val)))
-		case 'X':
-			b.WriteString(fmt.Sprintf("%X", uint64(val)))
+			var uv uint64
+			switch lenMod {
+			case "hh":
+				uv = uint64(uint8(val))
+			case "h":
+				uv = uint64(uint16(val))
+			case "l", "ll", "z", "t", "j":
+				uv = uint64(val)
+			default:
+				uv = uint64(uint32(val))
+			}
+			b.WriteString(fmt.Sprintf(goSpec('d'), uv))
+		case 'o', 'x', 'X':
+			var uv uint64
+			if is64 {
+				uv = uint64(val)
+			} else if lenMod == "hh" {
+				uv = uint64(uint8(val))
+			} else if lenMod == "h" {
+				uv = uint64(uint16(val))
+			} else {
+				uv = uint64(uint32(val))
+			}
+			b.WriteString(fmt.Sprintf(goSpec(spec), uv))
+		case 'f', 'F', 'e', 'E', 'g', 'G', 'a', 'A':
+			fv := math.Float64frombits(uint64(val))
+			if spec == 'a' || spec == 'A' {
+				b.WriteString(fmt.Sprintf(goSpec('x'), fv))
+			} else {
+				b.WriteString(fmt.Sprintf(goSpec(spec), fv))
+			}
 		case 'p':
 			b.WriteString(fmt.Sprintf("0x%x", uint64(val)))
 		case 's':
-			if val == 0 {
-				b.WriteString("(null)")
-			} else {
-				b.WriteString(cString(val))
+			sval := "(null)"
+			if val != 0 {
+				sval = cString(val)
 			}
+			b.WriteString(fmt.Sprintf(goSpec('s'), sval))
 		case 'c':
-			b.WriteByte(byte(val))
+			b.WriteString(fmt.Sprintf(goSpec('c'), rune(byte(val))))
+		case 'n':
+			if val != 0 {
+				storeInt(val, int64(b.Len()), lenMod)
+			}
 		default:
 			b.WriteByte('%')
 			b.WriteString(lenMod)
@@ -671,7 +847,7 @@ func Abort() {
 func Time(t int64) int64 {
 	now := time.Now().Unix()
 	if t != 0 {
-		*(*int64)(unsafe.Pointer(uintptr(t))) = now
+		writeI64(t, now)
 	}
 	return now
 }
@@ -872,14 +1048,14 @@ func Strtoull(s, endptr, base int64) int64 {
 func strtolx(s, endptr, base int64, isUnsigned bool) int64 {
 	if s == 0 {
 		if endptr != 0 {
-			*(*int64)(unsafe.Pointer(uintptr(endptr))) = s
+			writeI64(endptr, s)
 		}
 		return 0
 	}
 	str := cString(s)
 	if str == "" {
 		if endptr != 0 {
-			*(*int64)(unsafe.Pointer(uintptr(endptr))) = s
+			writeI64(endptr, s)
 		}
 		return 0
 	}
@@ -935,14 +1111,14 @@ func strtolx(s, endptr, base int64, isUnsigned bool) int64 {
 	if idx == startIdx {
 		// No digits consumed
 		if endptr != 0 {
-			*(*int64)(unsafe.Pointer(uintptr(endptr))) = s
+			writeI64(endptr, s)
 		}
 		return 0
 	}
 
 	// Set end pointer
 	if endptr != 0 {
-		*(*int64)(unsafe.Pointer(uintptr(endptr))) = s + int64(idx)
+		writeI64(endptr, s+int64(idx))
 	}
 
 	if neg && !isUnsigned {
@@ -966,26 +1142,166 @@ func hexDigit(c byte) int64 {
 }
 
 // ---------------------------------------------------------------------------
-// Bsearch and Qsort (NOTE: require function pointer support not yet in codegen)
-//
-// These are implemented for completeness but cannot be called from C code
-// compiled with gocc because the codegen does not support indirect calls
-// (function pointers). Once CALL (AX) is implemented, these will work.
+// Bsearch and Qsort (real C comparator callbacks via callCmp2)
 // ---------------------------------------------------------------------------
 
+type cArraySorter struct {
+	base  int64
+	nmemb int64
+	size  int64
+	cmp   int64
+	mem   []byte
+	tmp   []byte
+}
+
+func (s *cArraySorter) Len() int { return int(s.nmemb) }
+
+func (s *cArraySorter) Less(i, j int) bool {
+	return callCmp2(s.cmp, s.base+int64(i)*s.size, s.base+int64(j)*s.size) < 0
+}
+
+func (s *cArraySorter) Swap(i, j int) {
+	if i == j {
+		return
+	}
+	ioff := int64(i) * s.size
+	joff := int64(j) * s.size
+	copy(s.tmp, s.mem[ioff:ioff+s.size])
+	copy(s.mem[ioff:ioff+s.size], s.mem[joff:joff+s.size])
+	copy(s.mem[joff:joff+s.size], s.tmp)
+}
+
 // Bsearch searches for key in a sorted array of nmemb elements of size bytes.
-// cmp is a function pointer — NOT YET SUPPORTED by gocc codegen.
 // C name: bsearch
 func Bsearch(key, base, nmemb, size, cmp int64) int64 {
-	// Stub — return 0 (not found) until indirect calls work
+	if key == 0 || base == 0 || nmemb <= 0 || size <= 0 || cmp == 0 {
+		return 0
+	}
+	lo, hi := int64(0), nmemb
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		elem := base + mid*size
+		c := callCmp2(cmp, key, elem)
+		if c == 0 {
+			return elem
+		}
+		if c < 0 {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
 	return 0
 }
 
-// Qsort sorts an array of nmemb elements of size bytes.
-// cmp is a function pointer — NOT YET SUPPORTED by gocc codegen.
+// Qsort sorts an array of nmemb elements of size bytes in place using cmp.
 // C name: qsort
 func Qsort(base, nmemb, size, cmp int64) {
-	// Stub — do nothing until indirect calls work
+	if base == 0 || nmemb <= 1 || size <= 0 || cmp == 0 {
+		return
+	}
+	sorter := &cArraySorter{
+		base:  base,
+		nmemb: nmemb,
+		size:  size,
+		cmp:   cmp,
+		mem:   rawMemory(base, nmemb*size),
+		tmp:   make([]byte, size),
+	}
+	sort.Sort(sorter)
+}
+
+// Atof converts a C string to float64.
+// C name: atof
+func Atof(s int64) float64 {
+	return Strtod(s, 0)
+}
+
+// Strtod converts a C string prefix to float64, updating *endptr if non-zero.
+// C name: strtod
+func Strtod(s, endptr int64) float64 {
+	if s == 0 {
+		if endptr != 0 {
+			writeI64(endptr, s)
+		}
+		return 0
+	}
+	str := cString(s)
+	i := 0
+	for i < len(str) && isSpaceB(str[i]) {
+		i++
+	}
+	v, n := parseFloatPrefix(str[i:])
+	if n == 0 {
+		if endptr != 0 {
+			writeI64(endptr, s)
+		}
+		return 0
+	}
+	if endptr != 0 {
+		writeI64(endptr, s+int64(i+n))
+	}
+	return v
+}
+
+// Strtof converts a C string prefix to float32 (returned as float64).
+// C name: strtof
+func Strtof(s, endptr int64) float64 {
+	return float64(float32(Strtod(s, endptr)))
+}
+
+// Imaxabs returns |j|.
+func Imaxabs(j int64) int64 { return Abs(j) }
+
+// Strtoimax parses a signed intmax_t.
+func Strtoimax(s, endptr, base int64) int64 { return Strtoll(s, endptr, base) }
+
+// Strtoumax parses an unsigned uintmax_t.
+func Strtoumax(s, endptr, base int64) int64 { return Strtoull(s, endptr, base) }
+
+// ---------------------------------------------------------------------------
+// Wide string functions (UTF-16 wchar_t = 2 bytes)
+// ---------------------------------------------------------------------------
+
+// Wcslen returns the number of uint16 code units before the NUL terminator.
+// C name: wcslen
+func Wcslen(s int64) int64 {
+	if s == 0 {
+		return 0
+	}
+	i := int64(0)
+	for {
+		v := binary.LittleEndian.Uint16(rawMemory(s+i*2, 2))
+		if v == 0 {
+			return i
+		}
+		i++
+	}
+}
+
+// Wcscmp compares two NUL-terminated UTF-16 wide strings.
+// C name: wcscmp
+func Wcscmp(a, b int64) int64 {
+	i := int64(0)
+	for {
+		ca := binary.LittleEndian.Uint16(rawMemory(a+i*2, 2))
+		cb := binary.LittleEndian.Uint16(rawMemory(b+i*2, 2))
+		if ca != cb {
+			return int64(ca) - int64(cb)
+		}
+		if ca == 0 {
+			return 0
+		}
+		i++
+	}
+}
+
+// Wcscpy copies a NUL-terminated UTF-16 wide string from src to dst.
+// C name: wcscpy
+func Wcscpy(dst, src int64) int64 {
+	n := (Wcslen(src) + 1) * 2
+	copy(rawMemory(dst, n), rawMemory(src, n))
+	return dst
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,3 +1400,34 @@ func Fabs(x float64) float64 { return math.Abs(x) }
 // Fmod returns the floating-point remainder of x/y.
 // C name: fmod
 func Fmod(x, y float64) float64 { return math.Mod(x, y) }
+
+func Trunc(x float64) float64        { return math.Trunc(x) }
+func Round(x float64) float64        { return math.Round(x) }
+func Log2(x float64) float64         { return math.Log2(x) }
+func Hypot(x, y float64) float64     { return math.Hypot(x, y) }
+func Cbrt(x float64) float64         { return math.Cbrt(x) }
+func Sinh(x float64) float64         { return math.Sinh(x) }
+func Cosh(x float64) float64         { return math.Cosh(x) }
+func Tanh(x float64) float64         { return math.Tanh(x) }
+func Fmax(x, y float64) float64      { return math.Max(x, y) }
+func Fmin(x, y float64) float64      { return math.Min(x, y) }
+func Copysign(x, y float64) float64  { return math.Copysign(x, y) }
+func Ldexp(x float64, e int64) float64 { return math.Ldexp(x, int(e)) }
+func Isnan(x float64) int64 {
+	if math.IsNaN(x) {
+		return 1
+	}
+	return 0
+}
+func Isinf(x float64) int64 {
+	if math.IsInf(x, 0) {
+		return 1
+	}
+	return 0
+}
+func Isfinite(x float64) int64 {
+	if !math.IsNaN(x) && !math.IsInf(x, 0) {
+		return 1
+	}
+	return 0
+}

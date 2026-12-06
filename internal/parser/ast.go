@@ -12,24 +12,58 @@ type Node interface {
 
 // TypeSpec represents a C type with size tracking.
 type TypeSpec struct {
-	Base       string // "char", "short", "int", "long", "void", "struct", "union", "bool"
-	Pointers   int    // number of * indirections
-	Size       int    // 1=char/bool, 2=short, 4=int, 8=long, 0=void
-	IsUnsigned bool   // true for unsigned types
-	IsBool     bool   // true for bool/_Bool types
-	Tag        string // struct/union tag name (may be empty)
-	Fields     []FieldDecl // struct/union fields (nil for non-struct types)
-	IsPacked   bool   // true for __attribute__((packed)) — no padding
-	Align      int    // minimum alignment from __attribute__((aligned(N)))
-	ElemSize   int    // element size when this type was declared as an array
-	IsChar     bool   // true for char / signed char / unsigned char
+	Base         string      // "char", "short", "int", "long", "int128", "void", "struct", "union", "bool", "float", "double", "ldouble", "complex_float", "complex_double"
+	Pointers     int         // number of * indirections
+	Size         int         // 1=char/bool, 2=short, 4=int, 8=long, 16=int128/complex_double, 0=void
+	IsUnsigned   bool        // true for unsigned types
+	IsBool       bool        // true for bool/_Bool types
+	Tag          string      // struct/union tag name (may be empty)
+	Fields       []FieldDecl // struct/union fields (nil for non-struct types)
+	IsPacked     bool        // true for __attribute__((packed)) — no padding
+	Align        int         // minimum alignment from __attribute__((aligned(N)))
+	ElemSize     int         // element size when this type was declared as an array
+	IsChar       bool        // true for char / signed char / unsigned char
+	IsFloat      bool        // scalar float / double / long double
+	IsInt128     bool        // __int128 / unsigned __int128
+	IsComplex    bool        // _Complex float / _Complex double
+	ArrayLen     int         // >0 fixed array length; -1 VLA; 0 not an array
+	ArrayDims    []int       // multi-dimensional fixed array dimensions (outermost first), e.g. [3, 4]
+	ArrayLenExpr Expr        // runtime length expression when ArrayLen == -1 (VLA)
+	BitWidth     int         // bit-field width when >0 (on field types)
+}
+
+// ArrayElemType returns the element TypeSpec obtained by subscripting an array once.
+func (t TypeSpec) ArrayElemType() TypeSpec {
+	elem := t
+	if len(t.ArrayDims) > 1 {
+		rem := t.ArrayDims[1:]
+		elem.ArrayDims = rem
+		elem.ArrayLen = rem[0]
+		elem.ArrayLenExpr = nil
+		elem.Size = t.ElemSize
+		if rem[0] > 0 {
+			elem.ElemSize = t.ElemSize / rem[0]
+		}
+		return elem
+	}
+	elem.ArrayDims = nil
+	elem.ArrayLen = 0
+	elem.ArrayLenExpr = nil
+	if t.ElemSize > 0 {
+		elem.Size = t.ElemSize
+	} else if elem.Pointers > 0 {
+		elem.Size = 8
+	}
+	elem.ElemSize = 0
+	return elem
 }
 
 // FieldDecl represents a struct/union field.
 type FieldDecl struct {
-	Type TypeSpec
-	Name string
-	Off  int // byte offset within struct/union
+	Type   TypeSpec
+	Name   string
+	Off    int // byte offset within struct/union
+	BitOff int // bit offset within storage unit when Type.BitWidth > 0
 }
 // ComputeSize sets Size and IsUnsigned defaults based on Base.
 func (t *TypeSpec) ComputeSize() {
@@ -45,8 +79,28 @@ func (t *TypeSpec) ComputeSize() {
 		t.Size = 4
 	case "long":
 		t.Size = 8
+	case "int128":
+		t.Size = 16
+		t.IsInt128 = true
 	case "void":
 		t.Size = 0
+	case "float":
+		t.Size = 4
+		t.IsFloat = true
+	case "double":
+		t.Size = 8
+		t.IsFloat = true
+	case "ldouble":
+		t.Size = 16
+		t.IsFloat = true
+	case "complex_float":
+		t.Size = 8
+		t.IsComplex = true
+		t.IsFloat = false
+	case "complex_double":
+		t.Size = 16
+		t.IsComplex = true
+		t.IsFloat = false
 	case "struct", "union":
 		// Size will be computed from fields
 	default:
@@ -82,21 +136,30 @@ func (p *Program) String() string { return "Program" }
 
 // GlobalDecl represents a global variable declaration: `int x;` or `int *x;`
 type GlobalDecl struct {
-	Type TypeSpec
-	Name string
+	Type     TypeSpec
+	Name     string
+	Init     Expr
+	IsExtern bool
+	IsStatic bool
+	IsWeak   bool
+	Align    int
 }
 
 func (g *GlobalDecl) String() string { return fmt.Sprintf("GlobalDecl(%s %s)", g.Type, g.Name) }
 
 // FunctionDecl represents a function definition (or extern declaration).
 type FunctionDecl struct {
-	Type       TypeSpec
-	Name       string
-	Params     []ParamDecl
-	Body       *CompoundStmt // nil for extern declarations
-	IsExtern   bool          // true if declared with 'extern'
-	IsVariadic bool          // not used initially
-	Alias      string        // non-empty for __attribute__((alias("target")))
+	Type          TypeSpec
+	Name          string
+	Params        []ParamDecl
+	Body          *CompoundStmt // nil for extern declarations
+	IsExtern      bool          // true if declared with 'extern'
+	IsStatic      bool          // true if declared with 'static'
+	IsVariadic    bool          // true if parameter list ends with '...'
+	Alias         string        // non-empty for __attribute__((alias("target")))
+	IsConstructor bool          // true for __attribute__((constructor))
+	IsDestructor  bool          // true for __attribute__((destructor))
+	IsWeak        bool          // true for __attribute__((weak))
 }
 func (f *FunctionDecl) String() string {
 	return fmt.Sprintf("FunctionDecl(%s %s)", f.Type, f.Name)
@@ -133,9 +196,10 @@ func (c *CompoundStmt) stmtNode()      {}
 
 // VarDecl represents a local variable declaration: `int x;` or `int x = expr;`
 type VarDecl struct {
-	Type  TypeSpec
-	Name  string
-	Init  Expr // may be nil
+	Type     TypeSpec
+	Name     string
+	Init     Expr // may be nil
+	IsStatic bool
 }
 
 func (v *VarDecl) String() string { return fmt.Sprintf("VarDecl(%s %s)", v.Type, v.Name) }
@@ -209,9 +273,10 @@ func (d *DoWhileStmt) stmtNode()      {}
 
 // SwitchStmt represents switch (expr) { case ... }
 type SwitchStmt struct {
-	Cond   Expr
-	Cases  []CaseClause
-	Default Stmt // may be nil
+	Cond     Expr
+	Cases    []CaseClause
+	Default  Stmt // may be nil
+	Preamble Stmt // declarations before the first case
 }
 
 type CaseClause struct {
@@ -254,11 +319,36 @@ type Expr interface {
 
 // IntegerExpr is an integer literal.
 type IntegerExpr struct {
-	Value int64
+	Value      int64
+	IsUnsigned bool
+	IsLong     bool
 }
 
 func (e *IntegerExpr) String() string { return fmt.Sprintf("Integer(%d)", e.Value) }
 func (e *IntegerExpr) exprNode()      {}
+
+// FloatExpr is a floating-point literal.
+type FloatExpr struct {
+	Value float64
+}
+
+func (e *FloatExpr) String() string { return fmt.Sprintf("Float(%g)", e.Value) }
+func (e *FloatExpr) exprNode()      {}
+
+// GenericExpr is _Generic(ctrl, type: expr, ...)
+type GenericExpr struct {
+	Ctrl    Expr
+	Assocs  []GenericAssoc
+	Default Expr
+}
+
+type GenericAssoc struct {
+	Type TypeSpec
+	Expr Expr
+}
+
+func (e *GenericExpr) String() string { return "Generic" }
+func (e *GenericExpr) exprNode()      {}
 
 // StringExpr is a string literal: "hello"
 type StringExpr struct {
@@ -337,10 +427,52 @@ type ConditionalExpr struct {
 func (e *ConditionalExpr) String() string { return fmt.Sprintf("Conditional(%s ? %s : %s)", e.Cond, e.Then, e.Else) }
 func (e *ConditionalExpr) exprNode()      {}
 
+// InitDesignator describes an optional .field or [index] designator on an InitListExpr item.
+type InitDesignator struct {
+	Field    string
+	HasIndex bool
+	Index    int
+}
+
 // InitListExpr represents a braced initializer list: { expr, ... }
 type InitListExpr struct {
-	Items []Expr
+	Items       []Expr
+	Designators []InitDesignator // parallel to Items (optional; zero value = positional)
 }
 
 func (e *InitListExpr) String() string { return fmt.Sprintf("InitList(%v)", e.Items) }
 func (e *InitListExpr) exprNode()      {}
+
+// StmtExpr represents a GNU statement expression: ({ stmt...; expr; })
+type StmtExpr struct {
+	Body *CompoundStmt
+}
+
+func (e *StmtExpr) String() string { return "StmtExpr" }
+func (e *StmtExpr) exprNode()      {}
+
+// WideStringExpr represents a UTF-16 (L"..." / u"...", CharSize=2) or UTF-32 (U"...", CharSize=4) string literal.
+type WideStringExpr struct {
+	Value    string
+	CharSize int // 2 or 4
+}
+
+func (e *WideStringExpr) String() string { return fmt.Sprintf("WideString(%d, %q)", e.CharSize, e.Value) }
+func (e *WideStringExpr) exprNode()      {}
+
+// ImagExpr represents an imaginary floating-point literal (e.g. 2.0i).
+type ImagExpr struct {
+	Value float64
+}
+
+func (e *ImagExpr) String() string { return fmt.Sprintf("Imag(%gi)", e.Value) }
+func (e *ImagExpr) exprNode()      {}
+
+// VaArgExpr represents va_arg(ap, T) / __builtin_va_arg(ap, T).
+type VaArgExpr struct {
+	List Expr
+	Type TypeSpec
+}
+
+func (e *VaArgExpr) String() string { return fmt.Sprintf("VaArg(%s, %s)", e.List, e.Type) }
+func (e *VaArgExpr) exprNode()      {}

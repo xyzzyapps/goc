@@ -1,10 +1,4 @@
-// stdarg.h — variable arguments (C99 §7.15)
-//
-// NOTE: gocc's variadic ABI passes all args on the stack in 8-byte slots.
-// va_list is a pointer type; va_start computes the address after the last
-// named parameter. Since Go's FP references are resolved at compile time,
-// va_start must be implemented as a builtin or compiler intrinsic for full
-// correctness. This header provides the type and macro skeleton.
+// stdarg.h — variable arguments (C99 §7.15 / C23)
 #ifndef STDARG_H
 #define STDARG_H
 

@@ -1,6 +1,6 @@
 // goccd — gocc playground web server.
 //
-// Serves a web-based C to Go Assembly playground at http://localhost:8080.
+// Serves a web-based C to Go Plan 9 / Native x86-64 assembly playground.
 //
 // Usage:
 //
@@ -10,27 +10,38 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"goc/internal/codegen"
 	"goc/internal/lexer"
 	"goc/internal/parser"
+	"goc/internal/preprocessor"
 )
 
 //go:embed static/index.html
 var staticHTML string
 
+const maxCompileBodyBytes = 1 << 20 // 1 MiB
+
 type compileRequest struct {
 	Source string `json:"source"`
+	Target string `json:"target,omitempty"` // "go" (default) or "native"
 }
 
 type compileResponse struct {
@@ -44,41 +55,115 @@ func main() {
 	openBrowser := flag.Bool("open", false, "Open browser automatically")
 	flag.Parse()
 
-	http.HandleFunc("/", handleIndex)
-	http.HandleFunc("/compile", handleCompile)
+	includeDir := findIncludeDir()
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           newHandler(includeDir),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 
-	fmt.Printf("gocc playground running at http://localhost%s\n", *addr)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	displayAddr := *addr
+	if strings.HasPrefix(displayAddr, ":") {
+		displayAddr = "localhost" + displayAddr
+	}
+	fmt.Printf("gocc playground running at http://%s\n", displayAddr)
 	fmt.Println("Press Ctrl+C to stop.")
 
 	if *openBrowser {
-		openURL("http://localhost" + *addr)
+		openURL("http://" + displayAddr)
 	}
 
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatal(err)
+		}
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}
+}
+
+func findIncludeDir() string {
+	var candidates []string
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "include"), filepath.Join(wd, "..", "include"), filepath.Join(wd, "..", "..", "include"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(d, "include"), filepath.Join(d, "..", "include"), filepath.Join(d, "..", "..", "include"))
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func newHandler(includeDir string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleIndex)
+	mux.HandleFunc("/compile", func(w http.ResponseWriter, r *http.Request) {
+		handleCompile(w, r, includeDir)
+	})
+	return mux
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(staticHTML))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write([]byte(staticHTML))
 }
 
-func handleCompile(w http.ResponseWriter, r *http.Request) {
+func writeJSON(w http.ResponseWriter, status int, resp compileResponse) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(resp)
+}
 
-	if r.Method != "POST" {
-		json.NewEncoder(w).Encode(compileResponse{
+func handleCompile(w http.ResponseWriter, r *http.Request, includeDir string) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, compileResponse{
 			Success: false,
-			Asm:     "Use POST method",
 			Error:   "Method not allowed",
 		})
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxCompileBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		json.NewEncoder(w).Encode(compileResponse{
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, compileResponse{
+				Success: false,
+				Error:   "Source exceeds 1 MiB limit",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, compileResponse{
 			Success: false,
-			Asm:     "",
 			Error:   fmt.Sprintf("Cannot read request: %v", err),
 		})
 		return
@@ -86,67 +171,86 @@ func handleCompile(w http.ResponseWriter, r *http.Request) {
 
 	var req compileRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		json.NewEncoder(w).Encode(compileResponse{
+		writeJSON(w, http.StatusBadRequest, compileResponse{
 			Success: false,
-			Asm:     "",
 			Error:   fmt.Sprintf("Invalid JSON: %v", err),
 		})
 		return
 	}
 
-	if req.Source == "" {
-		json.NewEncoder(w).Encode(compileResponse{
+	if strings.TrimSpace(req.Source) == "" {
+		writeJSON(w, http.StatusBadRequest, compileResponse{
 			Success: false,
-			Asm:     "",
 			Error:   "Empty source",
 		})
 		return
 	}
 
-	// Compile
-	asm, errs := compileString(req.Source)
-
-	if len(errs) > 0 {
-		errorMsg := strings.Join(errs, "\n")
-		json.NewEncoder(w).Encode(compileResponse{
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if target == "" {
+		target = "go"
+	}
+	if target != "go" && target != "native" {
+		writeJSON(w, http.StatusBadRequest, compileResponse{
 			Success: false,
-			Asm:     asm,
-			Error:   errorMsg,
+			Error:   fmt.Sprintf("Unknown target %q (want go or native)", req.Target),
 		})
 		return
 	}
 
-	json.NewEncoder(w).Encode(compileResponse{
+	asm, errs := compileString(req.Source, target, includeDir)
+	if len(errs) > 0 {
+		writeJSON(w, http.StatusOK, compileResponse{
+			Success: false,
+			Asm:     asm,
+			Error:   strings.Join(errs, "\n"),
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, compileResponse{
 		Success: true,
 		Asm:     asm,
 	})
 }
 
-// compileString runs the gocc pipeline on a C source string.
-func compileString(source string) (string, []string) {
-	l := lexer.New(source)
+// compileString safely preprocesses and compiles C source into Go Plan 9 or native assembly.
+func compileString(source, target, includeDir string) (asm string, errs []string) {
+	defer func() {
+		if r := recover(); r != nil {
+			asm = ""
+			errs = []string{fmt.Sprintf("internal compiler error: %v", r)}
+		}
+	}()
+
+	pp := preprocessor.New()
+	pp.RestrictIncludes = true
+	if includeDir != "" {
+		pp.AddIncludeDir(includeDir)
+	}
+	if target == "native" {
+		pp.AddDefine("__GOC_NATIVE__", "1")
+	} else {
+		pp.AddDefine("__GOC_GO__", "1")
+	}
+	preprocessed, err := pp.ProcessString(source, "playground.c")
+	if err != nil {
+		return "", []string{err.Error()}
+	}
+
+	l := lexer.New(preprocessed)
 	p := parser.New(l)
 	prog := p.ParseProgram()
 
-	// Collect errors
-	var errs []string
-	for _, e := range l.Errors() {
-		errs = append(errs, e)
-	}
-	for _, e := range p.Errors() {
-		errs = append(errs, e)
-	}
+	errs = append(errs, l.Errors()...)
+	errs = append(errs, p.Errors()...)
 
-	if len(errs) > 0 {
-		// Return partial assembly on errors for debugging
-		gen := codegen.New()
-		asm := gen.Generate(prog)
-		return asm, errs
+	if target == "native" {
+		asm = codegen.NewNative().Generate(prog)
+	} else {
+		asm = codegen.New().Generate(prog)
 	}
-
-	gen := codegen.New()
-	asm := gen.Generate(prog)
-	return asm, nil
+	return asm, errs
 }
 
 // openURL opens a URL in the default browser.

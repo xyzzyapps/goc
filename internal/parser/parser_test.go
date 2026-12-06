@@ -393,6 +393,95 @@ func TestTypedefPointer(t *testing.T) {
 	}
 }
 
+func TestGlobalStringArray(t *testing.T) {
+	cases := []string{
+		`int a[] = { 1, 2 };`,
+		`char * x[] = { "a", "b" };`,
+		`const char * const x[] = { "a", "b" };`,
+		`static const char * const x[] = { "a", "b" };`,
+		`static const char * const x[] = { "a", "b", };`,
+		`static const char * const x[] = { "A=" "1", "B" };`,
+		"static const char * const x[] = {\n  \"A=\" \"1\",\n  \"B\",\n};\n",
+	}
+	for _, src := range cases {
+		l := lexer.New(src)
+		p := New(l)
+		p.ParseProgram()
+		if errs := p.Errors(); len(errs) > 0 {
+			t.Errorf("src %q errors %v", src, errs)
+		}
+	}
+}
+
+func TestLocalFuncPtr(t *testing.T) {
+	src := `
+struct M { int (*xSectorSize)(int); };
+int f(struct M *id) {
+  int (*xSectorSize)(int) = id->xSectorSize;
+  return xSectorSize ? xSectorSize(1) : 4096;
+}
+`
+	prog := parseOK(t, src)
+	fn := prog.Decls[len(prog.Decls)-1].(*FunctionDecl)
+	found := false
+	for _, it := range fn.Body.Items {
+		if it.Decl != nil && it.Decl.Name == "xSectorSize" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("local xSectorSize not parsed, items=%v", fn.Body.Items)
+	}
+}
+
+func TestCommaLocals(t *testing.T) {
+	src := `int f(void) { int iCur = 0, iHwtr = 0; return iHwtr; }`
+	prog := parseOK(t, src)
+	fn := prog.Decls[0].(*FunctionDecl)
+	n := 0
+	names := []string{}
+	for _, it := range fn.Body.Items {
+		if it.Decl != nil {
+			n++
+			names = append(names, it.Decl.Name)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("want 2 decls got %d %v", n, names)
+	}
+}
+
+func TestLocalTypedefVar(t *testing.T) {
+	src := `typedef int sqlite3_int64; int f(void) { sqlite3_int64 iCur = 0; return iCur; }`
+	parseOK(t, src)
+}
+
+func TestTypedefFuncPtr(t *testing.T) {
+	src := `typedef int (*RecordCompare)(int, const void *); RecordCompare f;`
+	prog := parseOK(t, src)
+	gd := prog.Decls[0].(*GlobalDecl)
+	if gd.Name != "f" {
+		t.Errorf("name %q", gd.Name)
+	}
+	if gd.Type.Pointers < 1 {
+		t.Errorf("expected function pointer, got %+v", gd.Type)
+	}
+}
+
+func TestTypedefEnumAndStruct(t *testing.T) {
+	src := `
+typedef enum { A, B = 3, C } Color;
+typedef enum bool { false = 0, true = !false } bool;
+typedef struct Vector2 { float x, y; } Vector2;
+Color c;
+Vector2 v;
+`
+	prog := parseOK(t, src)
+	if len(prog.Decls) < 2 {
+		t.Fatalf("decls %d", len(prog.Decls))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Control flow
 // ---------------------------------------------------------------------------
@@ -928,5 +1017,140 @@ int f(void) {
 	}
 	if found[2] == nil || !found[2].Type.IsChar || !found[2].Type.IsUnsigned {
 		t.Errorf("unsigned char should be unsigned, got %+v", found[2])
+	}
+}
+
+
+func TestStructCommaFieldsAndAlignment(t *testing.T) {
+	src := `typedef struct Vector2 { float x, y; } Vector2; Vector2 v;`
+	prog := parseOK(t, src)
+	gd := prog.Decls[0].(*GlobalDecl)
+	if len(gd.Type.Fields) != 2 {
+		t.Fatalf("expected 2 fields (x and y), got %d: %+v", len(gd.Type.Fields), gd.Type.Fields)
+	}
+	if gd.Type.Fields[0].Name != "x" || gd.Type.Fields[0].Off != 0 {
+		t.Errorf("field 0: got %+v", gd.Type.Fields[0])
+	}
+	if gd.Type.Fields[1].Name != "y" || gd.Type.Fields[1].Off != 4 {
+		t.Errorf("field 1: got %+v", gd.Type.Fields[1])
+	}
+	if gd.Type.Size != 8 {
+		t.Errorf("expected Vector2 size 8, got %d", gd.Type.Size)
+	}
+}
+
+func TestTopLevelCommaGlobalsAndPointerStars(t *testing.T) {
+	src := `int a = 1, *p = 0, b = 2;`
+	prog := parseOK(t, src)
+	if len(prog.Decls) != 3 {
+		t.Fatalf("expected 3 globals, got %d", len(prog.Decls))
+	}
+	g0 := prog.Decls[0].(*GlobalDecl)
+	g1 := prog.Decls[1].(*GlobalDecl)
+	g2 := prog.Decls[2].(*GlobalDecl)
+	if g0.Name != "a" || g0.Type.Pointers != 0 {
+		t.Errorf("g0: %+v", g0)
+	}
+	if g1.Name != "p" || g1.Type.Pointers != 1 {
+		t.Errorf("g1: %+v", g1)
+	}
+	if g2.Name != "b" || g2.Type.Pointers != 0 {
+		t.Errorf("g2: %+v", g2)
+	}
+}
+
+func TestDesignatedInitializerPreserved(t *testing.T) {
+	src := `struct P { int x; int y; }; int f(void) { struct P p = { .y = 99, .x = 1 }; return p.x; }`
+	prog := parseOK(t, src)
+	fn := prog.Decls[len(prog.Decls)-1].(*FunctionDecl)
+	il := fn.Body.Items[0].Decl.Init.(*InitListExpr)
+	if len(il.Designators) != 2 || il.Designators[0].Field != "y" || il.Designators[1].Field != "x" {
+		t.Fatalf("expected designators [y, x], got %+v", il.Designators)
+	}
+}
+
+func TestCompoundLiteralParse(t *testing.T) {
+	src := `typedef struct C { unsigned char r, g, b, a; } C; C f(void) { return (C){1, 2, 3, 255}; }`
+	parseOK(t, src)
+}
+
+func TestBitFieldPacking(t *testing.T) {
+	src := `struct BF { unsigned int a : 3; unsigned int b : 5; int c : 4; }; struct BF x;`
+	prog := parseOK(t, src)
+	gd := prog.Decls[len(prog.Decls)-1].(*GlobalDecl)
+	if gd.Type.Size != 4 {
+		t.Fatalf("expected bitfields to pack into 4 bytes, got %d", gd.Type.Size)
+	}
+	if gd.Type.Fields[0].BitOff != 0 || gd.Type.Fields[1].BitOff != 3 || gd.Type.Fields[2].BitOff != 8 {
+		t.Errorf("unexpected bit offsets: %+v", gd.Type.Fields)
+	}
+}
+
+func TestMalformedAttributeDoesNotHang(t *testing.T) {
+	_, errs := parse(`void f(void) __attribute__((foo`)
+	if len(errs) == 0 {
+		t.Fatal("expected parse error for malformed attribute")
+	}
+}
+
+func TestStaticAssertConstantExpr(t *testing.T) {
+	parseOK(t, `_Static_assert(1 + 2 * 3 == 7, "math"); int x;`)
+	_, errs := parse(`_Static_assert(1 + 1 == 3, "bad math");`)
+	if len(errs) == 0 {
+		t.Fatal("expected static_assert failure for 1+1==3")
+	}
+}
+
+func TestStaticLocalFlag(t *testing.T) {
+	prog := parseOK(t, `int f(void) { static int c = 0; return c; }`)
+	fn := prog.Decls[0].(*FunctionDecl)
+	if !fn.Body.Items[0].Decl.IsStatic {
+		t.Fatal("expected IsStatic=true on static local")
+	}
+}
+
+func TestC23TypedEnumStmtExprAttrsAndFold(t *testing.T) {
+	src := `
+enum Small : unsigned char { S_A = 1, S_B = 2 };
+__attribute__((constructor)) void c_init(void) {}
+__attribute__((weak)) int w_fn(void) { return 1; }
+int f(int x) {
+	int a = __builtin_constant_p(3 + 4 * 5);
+	int b = __builtin_constant_p(x);
+	int c = ({ int t = 2 + 3; t * 4; });
+	__int128 big = 1;
+	double _Complex z = 1.0 + 2.0i;
+	return a + b + c + (int)sizeof(enum Small) + (int)sizeof(big) + (int)sizeof(z);
+}
+`
+	prog := parseOK(t, src)
+	FoldProgram(prog)
+	var foundCtor, foundWeak bool
+	for _, d := range prog.Decls {
+		if fn, ok := d.(*FunctionDecl); ok {
+			if fn.Name == "c_init" && fn.IsConstructor {
+				foundCtor = true
+			}
+			if fn.Name == "w_fn" && fn.IsWeak {
+				foundWeak = true
+			}
+			if fn.Name == "f" {
+				// a = __builtin_constant_p(23) -> IntegerExpr{1}
+				aInit, ok := fn.Body.Items[0].Decl.Init.(*IntegerExpr)
+				if !ok || aInit.Value != 1 {
+					t.Fatalf("expected folded __builtin_constant_p(const) == 1, got %#v", fn.Body.Items[0].Decl.Init)
+				}
+				bInit, ok := fn.Body.Items[1].Decl.Init.(*IntegerExpr)
+				if !ok || bInit.Value != 0 {
+					t.Fatalf("expected folded __builtin_constant_p(var) == 0, got %#v", fn.Body.Items[1].Decl.Init)
+				}
+				if _, ok := fn.Body.Items[2].Decl.Init.(*StmtExpr); !ok {
+					t.Fatalf("expected StmtExpr, got %T", fn.Body.Items[2].Decl.Init)
+				}
+			}
+		}
+	}
+	if !foundCtor || !foundWeak {
+		t.Fatalf("expected ctor=%v weak=%v", foundCtor, foundWeak)
 	}
 }

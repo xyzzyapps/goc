@@ -40,14 +40,16 @@ type Preprocessor struct {
 	macros      map[string]macro
 	includeDirs []string
 	output      strings.Builder
-	sourceDir   string
-	sourceName  string
-	lineNum     int
+	sourceDir        string
+	sourceName       string
+	baseFile         string
+	lineNum          int
 	ifStack     []ifState
 	pragmaOnce  map[string]bool
-	Warnings    []string
-	counter     int
-	now         time.Time
+	Warnings         []string
+	counter          int
+	now              time.Time
+	RestrictIncludes bool // when true, disallow absolute paths and ".." in #include
 }
 
 // New creates a Preprocessor with default object-like macros.
@@ -72,9 +74,26 @@ func New() *Preprocessor {
 		"LONG_MIN":     "-9223372036854775808",
 		"LONG_MAX":     "9223372036854775807",
 		"ULONG_MAX":    "18446744073709551615",
-		"CHAR_BIT":     "8",
-		"SIZE_MAX":     "18446744073709551615",
-		"__STDC__":     "1",
+		"CHAR_BIT":                 "8",
+		"SIZE_MAX":                 "18446744073709551615",
+		"__STDC__":                 "1",
+		"__STDC_VERSION__":         "201112L",
+		"__STDC_HOSTED__":          "1",
+		"__LP64__":                 "1",
+		"_LP64":                    "1",
+		"__CHAR_BIT__":             "8",
+		"__SIZEOF_SHORT__":         "2",
+		"__SIZEOF_INT__":           "4",
+		"__SIZEOF_LONG__":          "8",
+		"__SIZEOF_LONG_LONG__":     "8",
+		"__SIZEOF_POINTER__":       "8",
+		"__SIZEOF_SIZE_T__":        "8",
+		"__SIZEOF_PTRDIFF_T__":     "8",
+		"__SIZEOF_FLOAT__":         "4",
+		"__SIZEOF_DOUBLE__":        "8",
+		"__ORDER_LITTLE_ENDIAN__":  "1234",
+		"__ORDER_BIG_ENDIAN__":     "4321",
+		"__BYTE_ORDER__":           "1234",
 	}
 	for k, v := range builtins {
 		p.macros[k] = macro{body: v}
@@ -101,6 +120,7 @@ func (p *Preprocessor) Process(filename string) (string, error) {
 	absDir, _ := filepath.Abs(filepath.Dir(filename))
 	p.sourceDir = absDir
 	p.sourceName = filename
+	p.baseFile = filename
 	p.lineNum = 0
 	p.output.Reset()
 	p.ifStack = nil
@@ -113,18 +133,24 @@ func (p *Preprocessor) Process(filename string) (string, error) {
 	return p.output.String(), nil
 }
 
-// ProcessString preprocesses a string directly (for testing).
+// ProcessString preprocesses a string directly (for testing and in-memory use).
 func (p *Preprocessor) ProcessString(source, sourceName string) (string, error) {
 	p.sourceDir = "."
 	p.sourceName = sourceName
+	p.baseFile = sourceName
 	p.lineNum = 0
 	p.output.Reset()
 	p.ifStack = nil
 	if err := p.processChunk(source); err != nil {
 		return "", err
 	}
+	if len(p.ifStack) != 0 {
+		return "", fmt.Errorf("%s: unterminated #if/#ifdef", p.sourceName)
+	}
 	return p.output.String(), nil
 }
+
+var errUnterminatedMacroArgs = fmt.Errorf("unterminated macro argument list")
 
 func (p *Preprocessor) emitting() bool {
 	if len(p.ifStack) == 0 {
@@ -135,8 +161,10 @@ func (p *Preprocessor) emitting() bool {
 
 func (p *Preprocessor) processChunk(source string) error {
 	source = joinContinuations(source)
+	source = stripCommentsPreserveLines(source)
 	lines := strings.Split(source, "\n")
-	for _, line := range lines {
+	for idx := 0; idx < len(lines); idx++ {
+		line := lines[idx]
 		p.lineNum++
 		trimmed := strings.TrimLeft(line, " \t\r")
 		if strings.HasPrefix(trimmed, "#") {
@@ -146,15 +174,132 @@ func (p *Preprocessor) processChunk(source string) error {
 			continue
 		}
 		if p.emitting() {
-			processed, err := p.expandLine(line, nil)
+			combined := line
+			var processed string
+			var err error
+			for {
+				processed, err = p.expandLine(combined, nil)
+				if err == errUnterminatedMacroArgs && idx+1 < len(lines) {
+					nextTrim := strings.TrimLeft(lines[idx+1], " \t\r")
+					if !strings.HasPrefix(nextTrim, "#") {
+						idx++
+						p.lineNum++
+						combined = combined + " " + lines[idx]
+						continue
+					}
+				}
+				break
+			}
 			if err != nil {
 				return err
+			}
+			processed, pragmas := extractPragmaOperators(processed)
+			for _, pr := range pragmas {
+				if err := p.handleDirective("#pragma " + pr); err != nil {
+					return err
+				}
 			}
 			p.output.WriteString(processed)
 			p.output.WriteByte('\n')
 		}
 	}
 	return nil
+}
+
+// stripCommentsPreserveLines removes // and /* */ comments outside string/char
+// literals while preserving newline count so __LINE__ stays accurate.
+func stripCommentsPreserveLines(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			q := c
+			b.WriteByte(c)
+			i++
+			for i < len(s) {
+				b.WriteByte(s[i])
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+					b.WriteByte(s[i])
+					i++
+					continue
+				}
+				if s[i] == q {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			b.WriteByte(' ')
+			for i < len(s) {
+				if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+					i += 2
+					break
+				}
+				if s[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			continue
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+func extractPragmaOperators(s string) (string, []string) {
+	const key = "_Pragma("
+	var pragmas []string
+	for {
+		i := strings.Index(s, key)
+		if i < 0 {
+			return s, pragmas
+		}
+		j := i + len(key)
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j >= len(s) || s[j] != '"' {
+			return s, pragmas
+		}
+		j++
+		start := j
+		for j < len(s) && s[j] != '"' {
+			if s[j] == '\\' && j+1 < len(s) {
+				j += 2
+				continue
+			}
+			j++
+		}
+		if j >= len(s) {
+			return s, pragmas
+		}
+		inner := s[start:j]
+		j++
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j < len(s) && s[j] == ')' {
+			j++
+		}
+		pragmas = append(pragmas, inner)
+		s = s[:i] + " " + s[j:]
+	}
 }
 
 func joinContinuations(s string) string {
@@ -212,6 +357,10 @@ func (p *Preprocessor) handleDirective(trimmed string) error {
 		p.pushIf(!ok)
 		return nil
 	case "if":
+		if !p.emitting() {
+			p.pushIf(false)
+			return nil
+		}
 		val, err := p.evalIfExpr(arg)
 		if err != nil {
 			return err
@@ -238,9 +387,14 @@ func (p *Preprocessor) handleDirective(trimmed string) error {
 		}
 		return nil
 	case "pragma":
-		if p.emitting() && strings.TrimSpace(arg) == "once" {
+		if p.emitting() && strings.HasPrefix(strings.TrimSpace(arg), "once") {
 			abs, _ := filepath.Abs(p.sourceName)
 			p.pragmaOnce[abs] = true
+		}
+		return nil
+	case "include_next":
+		if p.emitting() {
+			return p.handleIncludeNext(arg)
 		}
 		return nil
 	case "line":
@@ -334,7 +488,15 @@ func (p *Preprocessor) handleLine(arg string) {
 	}
 }
 
+func (p *Preprocessor) handleIncludeNext(rest string) error {
+	return p.handleIncludeFrom(rest, true)
+}
+
 func (p *Preprocessor) handleInclude(rest string) error {
+	return p.handleIncludeFrom(rest, false)
+}
+
+func (p *Preprocessor) handleIncludeFrom(rest string, next bool) error {
 	rest = strings.TrimSpace(rest)
 	expanded, err := p.expandLine(rest, nil)
 	if err != nil {
@@ -357,7 +519,12 @@ func (p *Preprocessor) handleInclude(rest string) error {
 	} else {
 		return fmt.Errorf("%s:%d: expected '<' or '\"' after #include", p.sourceName, p.lineNum)
 	}
-	fullPath := p.findFile(filename)
+	var fullPath string
+	if next {
+		fullPath = p.findFileNext(filename)
+	} else {
+		fullPath = p.findFile(filename)
+	}
 	if fullPath == "" {
 		return fmt.Errorf("%s:%d: include file not found: %s", p.sourceName, p.lineNum, filename)
 	}
@@ -380,7 +547,45 @@ func (p *Preprocessor) handleInclude(rest string) error {
 	return err
 }
 
+func (p *Preprocessor) findFileNext(filename string) string {
+	seen := false
+	cur := filepath.Clean(p.sourceDir)
+	path := filepath.Join(p.sourceDir, filename)
+	if fileExists(path) {
+		seen = true
+	}
+	for _, dir := range p.includeDirs {
+		path = filepath.Join(dir, filename)
+		if !fileExists(path) {
+			continue
+		}
+		if !seen {
+			if filepath.Clean(dir) == cur {
+				seen = true
+				continue
+			}
+			seen = true
+			continue
+		}
+		return path
+	}
+	return ""
+}
+
 func (p *Preprocessor) findFile(filename string) string {
+	if p.RestrictIncludes {
+		clean := filepath.Clean(filename)
+		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") || strings.Contains(clean, string(filepath.Separator)+"..") {
+			return ""
+		}
+		for _, dir := range p.includeDirs {
+			path := filepath.Join(dir, clean)
+			if fileExists(path) {
+				return path
+			}
+		}
+		return ""
+	}
 	path := filepath.Join(p.sourceDir, filename)
 	if fileExists(path) {
 		return path
@@ -617,6 +822,18 @@ func (p *Preprocessor) expandTokens(toks []token, hide map[string]bool) ([]token
 			out = append(out, token{kind: "str", val: strconv.Quote(p.sourceName)})
 			i++
 			continue
+		case "__BASE_FILE__":
+			bf := p.baseFile
+			if bf == "" {
+				bf = p.sourceName
+			}
+			out = append(out, token{kind: "str", val: strconv.Quote(bf)})
+			i++
+			continue
+		case "__FILE_NAME__":
+			out = append(out, token{kind: "str", val: strconv.Quote(filepath.Base(p.sourceName))})
+			i++
+			continue
 		case "__DATE__":
 			out = append(out, token{kind: "str", val: p.now.Format("\"Jan 02 2006\"")})
 			i++
@@ -721,7 +938,7 @@ func collectMacroArgs(toks []token, openIdx int) (args []string, next int, err e
 		cur.WriteString(t.val)
 		i++
 	}
-	return nil, i, fmt.Errorf("unterminated macro argument list")
+	return nil, i, errUnterminatedMacroArgs
 }
 
 func (p *Preprocessor) substFunctionMacro(name string, m macro, args []string, hide map[string]bool) ([]token, error) {
@@ -741,11 +958,47 @@ func (p *Preprocessor) substFunctionMacro(name string, m macro, args []string, h
 			argmap[param] = ""
 		}
 	}
+	vaArgs := strings.TrimSpace(argmap["__VA_ARGS__"])
 	bodyToks := tokenize(m.body)
 	var subst []token
 	i := 0
 	for i < len(bodyToks) {
 		t := bodyToks[i]
+		if t.kind == "ident" && t.val == "__VA_OPT__" {
+			j := skipSpaces(bodyToks, i+1)
+			if j < len(bodyToks) && bodyToks[j].kind == "punct" && bodyToks[j].val == "(" {
+				depth := 1
+				j++
+				var inner []token
+				for j < len(bodyToks) && depth > 0 {
+					if bodyToks[j].kind == "punct" && bodyToks[j].val == "(" {
+						depth++
+					} else if bodyToks[j].kind == "punct" && bodyToks[j].val == ")" {
+						depth--
+						if depth == 0 {
+							j++
+							break
+						}
+					}
+					if depth > 0 {
+						inner = append(inner, bodyToks[j])
+					}
+					j++
+				}
+				if vaArgs != "" {
+					// Splice inner tokens back into bodyToks so parameter substitution
+					// (including __VA_ARGS__), stringizing (#), and pasting (##) apply inside __VA_OPT__.
+					rest := make([]token, 0, len(inner)+len(bodyToks)-j)
+					rest = append(rest, inner...)
+					rest = append(rest, bodyToks[j:]...)
+					bodyToks = rest
+					i = 0
+					continue
+				}
+				i = j
+				continue
+			}
+		}
 		if t.kind == "punct" && t.val == "#" {
 			j := skipSpaces(bodyToks, i+1)
 			if j < len(bodyToks) && bodyToks[j].kind == "ident" {
@@ -815,11 +1068,35 @@ func (p *Preprocessor) substFunctionMacro(name string, m macro, args []string, h
 
 // ----- #if expressions -----
 
+func stripPPComments(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '/' {
+			break
+		}
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(s) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 func (p *Preprocessor) evalIfExpr(s string) (int64, error) {
+	s = stripPPComments(s)
 	s = p.replaceDefined(s)
 	s = p.replaceHasInclude(s)
 	s = p.replaceHasFeature(s, "__has_attribute", p.hasAttribute)
 	s = p.replaceHasFeature(s, "__has_builtin", p.hasBuiltin)
+	s = p.replaceHasFeature(s, "__has_extension", func(string) bool { return false })
+	s = p.replaceHasFeature(s, "__has_feature", func(string) bool { return false })
 	expanded, err := p.expandLine(s, nil)
 	if err != nil {
 		return 0, err
@@ -827,7 +1104,7 @@ func (p *Preprocessor) evalIfExpr(s string) (int64, error) {
 	expanded = remainingIdentsToZero(expanded)
 	e := &ifEval{s: expanded}
 	e.skip()
-	v, err := e.parseOr()
+	v, err := e.parseTernary()
 	if err != nil {
 		return 0, fmt.Errorf("%s:%d: %v", p.sourceName, p.lineNum, err)
 	}
@@ -965,7 +1242,20 @@ func (p *Preprocessor) hasAttribute(name string) bool {
 func (p *Preprocessor) hasBuiltin(name string) bool {
 	switch strings.TrimSpace(name) {
 	case "__builtin_memcpy", "__builtin_memset", "__builtin_memmove", "__builtin_memcmp",
-		"__builtin_strlen", "__builtin_strcpy", "__builtin_abs", "__builtin_exit", "__builtin_abort":
+		"__builtin_strlen", "__builtin_strcpy", "__builtin_strncpy", "__builtin_strcat",
+		"__builtin_strcmp", "__builtin_strchr", "__builtin_abs", "__builtin_labs", "__builtin_llabs",
+		"__builtin_exit", "__builtin_abort", "__builtin_puts",
+		"__builtin_expect", "__builtin_constant_p", "__builtin_trap", "__builtin_unreachable",
+		"__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll",
+		"__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
+		"__builtin_clz", "__builtin_clzl", "__builtin_clzll",
+		"__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
+		"__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow",
+		"__builtin_va_start", "__builtin_va_arg", "__builtin_va_end", "__builtin_va_copy",
+		"__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_add_and_fetch", "__sync_sub_and_fetch",
+		"__sync_val_compare_and_swap", "__sync_bool_compare_and_swap", "__sync_synchronize",
+		"__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n", "__atomic_compare_exchange_n",
+		"__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_thread_fence":
 		return true
 	}
 	return false
@@ -973,12 +1263,37 @@ func (p *Preprocessor) hasBuiltin(name string) bool {
 
 func remainingIdentsToZero(s string) string {
 	toks := tokenize(s)
-	for i, t := range toks {
+	var out []token
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
 		if t.kind == "ident" {
-			toks[i] = token{kind: "num", val: "0"}
+			out = append(out, token{kind: "num", val: "0"})
+			j := i + 1
+			for j < len(toks) && toks[j].kind == "space" {
+				j++
+			}
+			if j < len(toks) && toks[j].kind == "punct" && toks[j].val == "(" {
+				depth := 0
+				for j < len(toks) {
+					if toks[j].kind == "punct" && toks[j].val == "(" {
+						depth++
+					}
+					if toks[j].kind == "punct" && toks[j].val == ")" {
+						depth--
+						if depth == 0 {
+							j++
+							break
+						}
+					}
+					j++
+				}
+				i = j - 1
+			}
+			continue
 		}
+		out = append(out, t)
 	}
-	return joinTokens(toks)
+	return joinTokens(out)
 }
 
 type ifEval struct {
@@ -990,6 +1305,34 @@ func (e *ifEval) skip() {
 	for e.i < len(e.s) && (e.s[e.i] == ' ' || e.s[e.i] == '\t') {
 		e.i++
 	}
+}
+
+func (e *ifEval) parseTernary() (int64, error) {
+	v, err := e.parseOr()
+	if err != nil {
+		return 0, err
+	}
+	e.skip()
+	if e.i < len(e.s) && e.s[e.i] == '?' {
+		e.i++
+		tVal, err := e.parseTernary()
+		if err != nil {
+			return 0, err
+		}
+		e.skip()
+		if e.i < len(e.s) && e.s[e.i] == ':' {
+			e.i++
+		}
+		fVal, err := e.parseTernary()
+		if err != nil {
+			return 0, err
+		}
+		if v != 0 {
+			return tVal, nil
+		}
+		return fVal, nil
+	}
+	return v, nil
 }
 
 func (e *ifEval) parseOr() (int64, error) {
@@ -1306,7 +1649,7 @@ func (e *ifEval) parsePrimary() (int64, error) {
 	e.skip()
 	if e.i < len(e.s) && e.s[e.i] == '(' {
 		e.i++
-		v, err := e.parseOr()
+		v, err := e.parseTernary()
 		if err != nil {
 			return 0, err
 		}
@@ -1315,6 +1658,37 @@ func (e *ifEval) parsePrimary() (int64, error) {
 			e.i++
 		}
 		return v, nil
+	}
+	if e.i < len(e.s) && e.s[e.i] == '\'' {
+		e.i++
+		var val int64
+		if e.i < len(e.s) && e.s[e.i] == '\\' && e.i+1 < len(e.s) {
+			e.i++
+			switch e.s[e.i] {
+			case 'n':
+				val = '\n'
+			case 't':
+				val = '\t'
+			case 'r':
+				val = '\r'
+			case '0':
+				val = 0
+			case '\\':
+				val = '\\'
+			case '\'':
+				val = '\''
+			default:
+				val = int64(e.s[e.i])
+			}
+			e.i++
+		} else if e.i < len(e.s) {
+			val = int64(e.s[e.i])
+			e.i++
+		}
+		if e.i < len(e.s) && e.s[e.i] == '\'' {
+			e.i++
+		}
+		return val, nil
 	}
 	start := e.i
 	if e.i < len(e.s) && (e.s[e.i] == '+' || e.s[e.i] == '-') {
@@ -1328,7 +1702,10 @@ func (e *ifEval) parsePrimary() (int64, error) {
 	}
 	lit := strings.TrimRight(e.s[start:e.i], "uUlL")
 	if lit == "" {
-		return 0, fmt.Errorf("expected number in #if")
+		if e.i < len(e.s) {
+			e.i++
+		}
+		return 0, nil
 	}
 	n, err := strconv.ParseInt(lit, 0, 64)
 	if err != nil {

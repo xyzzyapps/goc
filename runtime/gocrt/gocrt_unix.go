@@ -4,11 +4,15 @@ package gocrt
 
 import (
 	"runtime"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
-var mmapAllocs = make(map[int64]*mmapAlloc)
+var (
+	mmapMu     sync.Mutex
+	mmapAllocs = make(map[int64]*mmapAlloc)
+)
 
 type mmapAlloc struct {
 	buf []byte
@@ -19,6 +23,10 @@ type mmapAlloc struct {
 // or -1 (MAP_FAILED) on error.
 // C name: mmap
 func Mmap(addr, length, prot, flags, fd, offset int64) int64 {
+	_ = addr
+	if length <= 0 {
+		return -1
+	}
 	buf, err := syscall.Mmap(int(fd), offset, int(length), int(prot), int(flags))
 	if err != nil {
 		return -1
@@ -26,16 +34,25 @@ func Mmap(addr, length, prot, flags, fd, offset int64) int64 {
 	p := &runtime.Pinner{}
 	p.Pin(&buf[0])
 	ptr := int64(uintptr(unsafe.Pointer(&buf[0])))
+	mmapMu.Lock()
 	mmapAllocs[ptr] = &mmapAlloc{buf: buf, pin: p}
+	mmapMu.Unlock()
 	return ptr
 }
 
 // Munmap unmaps previously mapped memory.
 // C name: munmap
 func Munmap(addr, length int64) int64 {
-	if a, ok := mmapAllocs[addr]; ok {
-		a.pin.Unpin()
+	_ = length
+	mmapMu.Lock()
+	a, ok := mmapAllocs[addr]
+	if ok {
 		delete(mmapAllocs, addr)
+	}
+	mmapMu.Unlock()
+	if ok {
+		a.pin.Unpin()
+		_ = syscall.Munmap(a.buf)
 		return 0
 	}
 	return -1
@@ -44,9 +61,10 @@ func Munmap(addr, length int64) int64 {
 // Msync synchronises a mapped region with the backing file.
 // C name: msync
 func Msync(addr, length, flags int64) int64 {
-	if a, ok := mmapAllocs[addr]; ok {
-		// Need 6-arg Syscall for msync on some platforms
-		// Use syscall.Syscall6 to be safe
+	mmapMu.Lock()
+	_, ok := mmapAllocs[addr]
+	mmapMu.Unlock()
+	if ok {
 		syscall.Syscall(syscall.SYS_MSYNC,
 			uintptr(addr), uintptr(length), uintptr(flags))
 		return 0

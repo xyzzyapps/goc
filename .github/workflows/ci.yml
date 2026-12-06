@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install qemu-user for ARM64 execution (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
+
+      - name: Vet (host, linux/amd64, android/arm64)
+        shell: bash
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 go vet ./runtime/gocrt
+
+      - name: Build CLI binaries
+        shell: bash
+        run: |
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          go build -o "gocc${EXT}" ./cmd/gocc/
+          go build -o "goccpp${EXT}" ./cmd/goccpp/
+          go build -o "goccd${EXT}" ./cmd/goccd/
+
+      - name: Test (race detector, incl. vendored compat/BearSSL & ARM64)
+        run: go test -race -count=1 -timeout 360s ./...

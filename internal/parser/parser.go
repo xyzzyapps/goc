@@ -4,19 +4,53 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"goc/internal/lexer"
 )
 
+type gccAttrs struct {
+	Alias         string
+	IsConstructor bool
+	IsDestructor  bool
+	IsWeak        bool
+	IsPacked      bool
+	Align         int
+}
+
+func mergeAttrs(a, b gccAttrs) gccAttrs {
+	if b.Alias != "" {
+		a.Alias = b.Alias
+	}
+	if b.IsConstructor {
+		a.IsConstructor = true
+	}
+	if b.IsDestructor {
+		a.IsDestructor = true
+	}
+	if b.IsWeak {
+		a.IsWeak = true
+	}
+	if b.IsPacked {
+		a.IsPacked = true
+	}
+	if b.Align > a.Align {
+		a.Align = b.Align
+	}
+	return a
+}
+
 // Parser implements a recursive descent parser for a C subset.
 type Parser struct {
-	l      *lexer.Lexer
-	tok    lexer.Token
-	errs   []string
-	types  map[string]TypeSpec // typedef aliases
-	enums  map[string]int64    // enum constant values
-	structs map[string]TypeSpec // named struct/union types
-	enumVal int64              // current auto-increment value for enum
+	l            *lexer.Lexer
+	tok          lexer.Token
+	errs         []string
+	types        map[string]TypeSpec // typedef aliases
+	enums        map[string]int64    // enum constant values
+	enumTypes    map[string]TypeSpec // named enum underlying types (C23)
+	structs      map[string]TypeSpec // named struct/union types
+	enumVal      int64               // current auto-increment value for enum
+	pendingDecls []Node              // queued declarations from comma-separated top-level decls
 }
 
 // New creates a new Parser that will read tokens from the given lexer.
@@ -32,13 +66,28 @@ func (p *Parser) Errors() []string { return p.errs }
 // ParseProgram parses a complete C translation unit.
 func (p *Parser) ParseProgram() *Program {
 	prog := &Program{}
-	for p.tok.Type != lexer.EOF {
+	for p.tok.Type != lexer.EOF || len(p.pendingDecls) > 0 {
+		if len(p.pendingDecls) > 0 {
+			prog.Decls = append(prog.Decls, p.pendingDecls[0])
+			p.pendingDecls = p.pendingDecls[1:]
+			continue
+		}
+		nerr := len(p.errs)
 		decl := p.parseTopLevel()
 		if decl != nil {
 			prog.Decls = append(prog.Decls, decl)
-		} else if len(p.errs) > 0 {
-			// On parse failure, advance to avoid infinite loop
+		} else if len(p.errs) > nerr && p.tok.Type != lexer.EOF {
+			if p.tok.Type != lexer.SEMICOLON && p.tok.Type != lexer.RBRACE {
+				p.skipToSemi()
+			} else {
+				p.advance()
+			}
+		} else if len(p.errs) > nerr {
 			p.advance()
+		}
+		if len(p.errs) > 4000 {
+			p.errs = append(p.errs, "too many errors; stopping")
+			break
 		}
 	}
 	return prog
@@ -95,7 +144,9 @@ func isCastStart(tt lexer.TokenType) bool {
 	switch tt {
 	case lexer.KW_INT, lexer.KW_VOID, lexer.KW_CHAR, lexer.KW_SHORT, lexer.KW_LONG,
 		lexer.KW_UNSIGNED, lexer.KW_SIGNED, lexer.KW_BOOL, lexer.KW_CONST,
-		lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_STRUCT, lexer.KW_UNION:
+		lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_STRUCT, lexer.KW_UNION, lexer.KW_ENUM,
+		lexer.KW_FLOAT, lexer.KW_DOUBLE, lexer.KW_ATOMIC, lexer.KW_COMPLEX,
+		lexer.KW_INT128, lexer.KW_UINT128:
 		return true
 	}
 	return false
@@ -113,7 +164,7 @@ func isTypedef(p *Parser, name string) bool {
 // isTypeKeyword returns true if the current token can start a type specifier.
 func (p *Parser) isTypeKeyword() bool {
 	switch p.tok.Type {
-	case lexer.KW_INT, lexer.KW_VOID, lexer.KW_CHAR, lexer.KW_SHORT, lexer.KW_LONG, lexer.KW_UNSIGNED, lexer.KW_SIGNED, lexer.KW_STRUCT, lexer.KW_UNION, lexer.KW_BOOL, lexer.KW_AUTO, lexer.KW_CONST, lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_TYPEOF, lexer.KW_TYPEOF_UNQUAL, lexer.KW_ALIGNOF, lexer.KW_ALIGNAS, lexer.KW_CONSTEXPR, lexer.KW_GENERIC, lexer.KW_BITINT, lexer.KW_NULLPTR:
+	case lexer.KW_INT, lexer.KW_VOID, lexer.KW_CHAR, lexer.KW_SHORT, lexer.KW_LONG, lexer.KW_UNSIGNED, lexer.KW_SIGNED, lexer.KW_STRUCT, lexer.KW_UNION, lexer.KW_ENUM, lexer.KW_BOOL, lexer.KW_AUTO, lexer.KW_CONST, lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_TYPEOF, lexer.KW_TYPEOF_UNQUAL, lexer.KW_ALIGNOF, lexer.KW_ALIGNAS, lexer.KW_CONSTEXPR, lexer.KW_GENERIC, lexer.KW_BITINT, lexer.KW_NULLPTR, lexer.KW_FLOAT, lexer.KW_DOUBLE, lexer.KW_ATOMIC, lexer.KW_COMPLEX, lexer.KW_THREAD_LOCAL, lexer.KW_INT128, lexer.KW_UINT128:
 		return true
 	case lexer.IDENTIFIER:
 		if p.types != nil {
@@ -121,25 +172,92 @@ func (p *Parser) isTypeKeyword() bool {
 				return true
 			}
 		}
+		if p.tok.Value == "__builtin_va_list" || p.tok.Value == "__gnuc_va_list" {
+			return true
+		}
 	}
 	return false
+}
+
+func (p *Parser) skipExt() {
+	p.skipExtAttrs()
+}
+
+func (p *Parser) skipExtAttrs() gccAttrs {
+	var attrs gccAttrs
+	for {
+		if p.tok.Type == lexer.KW_ATTRIBUTE {
+			attrs = mergeAttrs(attrs, p.parseGccAttributes())
+			continue
+		}
+		if p.tok.Type == lexer.IDENTIFIER {
+			switch p.tok.Value {
+			case "__cdecl", "__stdcall", "__fastcall", "__thiscall", "__vectorcall",
+				"__inline", "__inline__", "__forceinline", "__w64", "__ptr32", "__ptr64",
+				"__unaligned", "__restrict", "__restrict__", "__volatile__", "__const__":
+				p.advance()
+				continue
+			case "__declspec":
+				p.advance()
+				if p.tok.Type == lexer.LPAREN {
+					depth := 0
+					for p.tok.Type != lexer.EOF {
+						if p.tok.Type == lexer.LPAREN {
+							depth++
+						}
+						if p.tok.Type == lexer.RPAREN {
+							depth--
+							p.advance()
+							if depth == 0 {
+								break
+							}
+							continue
+						}
+						p.advance()
+					}
+				}
+				continue
+			}
+		}
+		break
+	}
+	return attrs
 }
 
 // ----- top-level -----
 
 func (p *Parser) parseTopLevel() Node {
+	if p.tok.Type == lexer.SEMICOLON {
+		p.advance()
+		return nil
+	}
 	if p.tok.Type == lexer.KW_TYPEDEF {
 		return p.parseTypedef()
 	}
-	if p.tok.Type == lexer.KW_ENUM {
-		p.parseEnum()
-		return nil // enum declaration produces no output
+	// Skip function/storage specifiers (inline, _Noreturn, __extension__, static, etc.)
+	isStatic := false
+	isExtern := false
+	var leadingAttrs gccAttrs
+	for {
+		switch p.tok.Type {
+		case lexer.KW_STATIC:
+			isStatic = true
+			p.advance()
+		case lexer.KW_EXTERN:
+			isExtern = true
+			p.advance()
+		case lexer.KW_INLINE, lexer.KW_NORETURN, lexer.KW_EXTENSION,
+			lexer.KW_REGISTER, lexer.KW_THREAD_LOCAL, lexer.KW_ATOMIC, lexer.KW_CONSTEXPR:
+			p.advance()
+		case lexer.KW_ATTRIBUTE:
+			leadingAttrs = mergeAttrs(leadingAttrs, p.parseGccAttributes())
+		default:
+			goto doneSpec
+		}
 	}
-	// Skip function specifiers (inline, _Noreturn - no-ops)
-	// Also skip __extension__ (GCC extension marker, no-op in gocc)
-	for p.tok.Type == lexer.KW_INLINE || p.tok.Type == lexer.KW_NORETURN || p.tok.Type == lexer.KW_EXTENSION {
-		p.advance()
-	}	// Handle _Static_assert (compile-time assertion)
+doneSpec:
+	leadingAttrs = mergeAttrs(leadingAttrs, p.skipExtAttrs())
+	// Handle _Static_assert (compile-time assertion)
 	if p.tok.Type == lexer.KW_STATIC_ASSERT {
 		p.advance()
 		p.expect(lexer.LPAREN)
@@ -154,7 +272,7 @@ func (p *Parser) parseTopLevel() Node {
 			}
 			p.parseAssignmentExpr() // consume (discard normally, but we saved the string)
 		}
-		if intExpr, ok := expr.(*IntegerExpr); ok && intExpr.Value == 0 {
+		if val, ok := constIntVal(expr); ok && val == 0 {
 			if assertMsg != "" {
 				p.errorExpected("static assertion failed: %s", assertMsg)
 			} else {
@@ -165,7 +283,17 @@ func (p *Parser) parseTopLevel() Node {
 		p.match(lexer.SEMICOLON)
 		return nil
 	}
-	isExtern := p.match(lexer.KW_EXTERN)
+	if p.tok.Type == lexer.KW_ENUM && !isStatic && !isExtern {
+		ts := p.parseEnumType()
+		if p.tok.Type == lexer.SEMICOLON {
+			p.advance()
+			return nil
+		}
+		if p.tok.Type == lexer.IDENTIFIER || p.tok.Type == lexer.OP_STAR || p.tok.Type == lexer.LPAREN {
+			return p.parseTopLevelAfterBase(ts, isExtern, isStatic, leadingAttrs)
+		}
+		return nil
+	}
 	// Handle standalone struct/union type definitions
 	if p.tok.Type == lexer.KW_STRUCT || p.tok.Type == lexer.KW_UNION {
 		base := "struct"
@@ -173,68 +301,335 @@ func (p *Parser) parseTopLevel() Node {
 			base = "union"
 		}
 		ts := p.parseStructUnion(base)
-		// After struct/union definition, check for variable name or semicolon
-		if p.tok.Type == lexer.IDENTIFIER {
-			name := p.tok.Value
-			p.advance()
-			if p.tok.Type == lexer.SEMICOLON {
-				p.advance()
-				return &GlobalDecl{Type: ts, Name: name}
-			}
-		if p.tok.Type == lexer.LPAREN {
-				fd := p.parseFunction(ts, name)
-				if isExtern {
-					fd.IsExtern = true
-				}
-				return fd
-			}
-			p.errorExpected("expected ';' or '(' after struct/union variable")
-			return nil		}
+		leadingAttrs = mergeAttrs(leadingAttrs, p.skipExtAttrs())
 		if p.tok.Type == lexer.SEMICOLON {
 			p.advance()
-			// Return a dummy non-nil node to prevent ParseProgram from advancing
-			return &GlobalDecl{Type: ts, Name: ""}
+			return &GlobalDecl{Type: ts, Name: "", IsStatic: isStatic, IsWeak: leadingAttrs.IsWeak, Align: leadingAttrs.Align}
+		}
+		if p.tok.Type == lexer.IDENTIFIER || p.tok.Type == lexer.OP_STAR || p.tok.Type == lexer.LPAREN {
+			return p.parseTopLevelAfterBase(ts, isExtern, isStatic, leadingAttrs)
 		}
 		p.errorExpected("expected identifier or ';' after struct/union")
 		return nil
 	}
 	// We need a type specifier to start a declaration
 	if p.isTypeKeyword() {
-		ts := p.parseTypeSpec()
-		if p.tok.Type != lexer.IDENTIFIER {
-			p.errorExpected("expected identifier after type specifier")
-			return nil
-		}
-		name := p.tok.Value
-		p.advance()
-
-		if p.tok.Type == lexer.LPAREN {
-			// Function definition or declaration
-			fd := p.parseFunction(ts, name)
-			if isExtern {
-				fd.IsExtern = true
-			}
-			return fd
-		}
-		// Global variable declaration
+		base := p.parseTypeSpecInner(false)
+		leadingAttrs = mergeAttrs(leadingAttrs, p.skipExtAttrs())
 		if p.tok.Type == lexer.SEMICOLON {
 			p.advance()
-			return &GlobalDecl{Type: ts, Name: name}
+			return &GlobalDecl{Type: base, Name: "", IsStatic: isStatic, IsWeak: leadingAttrs.IsWeak, Align: leadingAttrs.Align}
 		}
-		p.errorExpected("expected ';' or '(' after identifier in top-level declaration")
-		return nil
+		return p.parseTopLevelAfterBase(base, isExtern, isStatic, leadingAttrs)
 	}
 	p.errorExpected("expected type specifier (int/void) at top level")
+	p.skipToSemi()
 	return nil
 }
 
-func (p *Parser) parseTypeSpec() TypeSpec {
-	ts := TypeSpec{Base: "int", Pointers: 0}
+func (p *Parser) parseTopLevelAfterBase(base TypeSpec, isExtern, isStatic bool, attrs gccAttrs) Node {
+	// Parse pointer stars for the first declarator so function definitions like `int *f(...)` work.
+	firstTS := base
+	for p.tok.Type == lexer.OP_STAR {
+		firstTS.Pointers++
+		firstTS.Size = 8
+		p.advance()
+		for p.tok.Type == lexer.KW_CONST || p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_RESTRICT {
+			p.advance()
+		}
+	}
+	attrs = mergeAttrs(attrs, p.skipExtAttrs())
+	if p.tok.Type == lexer.IDENTIFIER && p.peekToken().Type == lexer.LPAREN {
+		name := p.tok.Value
+		p.advance()
+		fd := p.parseFunction(firstTS, name, attrs)
+		if isExtern {
+			fd.IsExtern = true
+		}
+		if isStatic {
+			fd.IsStatic = true
+		}
+		return fd
+	}
+	var decls []Node
+	for i := 0; ; i++ {
+		ts := base
+		if i == 0 {
+			ts = firstTS
+		}
+		name, ts, declAttrs := p.parseDeclaratorWithAttrs(ts)
+		merged := mergeAttrs(attrs, declAttrs)
+		if name == "" {
+			if i == 0 {
+				p.errorExpected("expected identifier after type specifier")
+				p.skipToSemi()
+				return nil
+			}
+			break
+		}
+		if merged.Align > ts.Align {
+			ts.Align = merged.Align
+		}
+		var ginit Expr
+		if p.match(lexer.OP_ASSIGN) {
+			ginit = p.parseInitOrExpr()
+			ts = inferArrayLenFromInit(ts, ginit)
+		}
+		decls = append(decls, &GlobalDecl{
+			Type:     ts,
+			Name:     name,
+			Init:     ginit,
+			IsExtern: isExtern && ginit == nil,
+			IsStatic: isStatic,
+			IsWeak:   merged.IsWeak,
+			Align:    merged.Align,
+		})
+		if !p.match(lexer.COMMA) {
+			break
+		}
+	}
+	if p.tok.Type == lexer.SEMICOLON {
+		p.advance()
+	} else {
+		p.errorExpected("expected ';' or '(' after identifier in top-level declaration")
+		p.skipToSemi()
+		if len(decls) == 0 {
+			return nil
+		}
+	}
+	if len(decls) > 1 {
+		p.pendingDecls = append(p.pendingDecls, decls[1:]...)
+	}
+	return decls[0]
+}
 
-	// Check for type qualifiers (volatile, restrict, const - all no-ops)
-	for p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_RESTRICT || p.tok.Type == lexer.KW_CONST {
+func inferArrayLenFromInit(ts TypeSpec, init Expr) TypeSpec {
+	if ts.ArrayLen < 0 || (ts.ArrayLen == 0 && ts.ElemSize > 0) {
+		switch iv := init.(type) {
+		case *InitListExpr:
+			if len(iv.Items) > 0 {
+				n := len(iv.Items)
+				for _, d := range iv.Designators {
+					if d.HasIndex && d.Index+1 > n {
+						n = d.Index + 1
+					}
+				}
+				ts.ArrayLen = n
+				ts.ArrayLenExpr = nil
+				if ts.ElemSize > 0 {
+					ts.Size = ts.ElemSize * n
+				}
+			}
+		case *StringExpr:
+			n := len(iv.Value) + 1
+			ts.ArrayLen = n
+			ts.ArrayLenExpr = nil
+			if ts.ElemSize == 0 {
+				ts.ElemSize = 1
+			}
+			ts.Size = ts.ElemSize * n
+		case *WideStringExpr:
+			n := utf8.RuneCountInString(iv.Value) + 1
+			ts.ArrayLen = n
+			ts.ArrayLenExpr = nil
+			if ts.ElemSize == 0 {
+				ts.ElemSize = iv.CharSize
+			}
+			ts.Size = ts.ElemSize * n
+		}
+	}
+	return ts
+}
+
+func (p *Parser) skipBalanced(open, close rune) {
+	// token types: use LPAREN/RPAREN or LBRACKET/RBRACKET
+	var ot, ct lexer.TokenType
+	if open == '(' {
+		ot, ct = lexer.LPAREN, lexer.RPAREN
+	} else {
+		ot, ct = lexer.LBRACKET, lexer.RBRACKET
+	}
+	if p.tok.Type != ot {
+		return
+	}
+	depth := 0
+	for p.tok.Type != lexer.EOF {
+		if p.tok.Type == ot {
+			depth++
+		}
+		if p.tok.Type == ct {
+			depth--
+			p.advance()
+			if depth == 0 {
+				return
+			}
+			continue
+		}
 		p.advance()
 	}
+}
+
+func (p *Parser) parseDeclarator(base TypeSpec) (string, TypeSpec) {
+	name, ts, _ := p.parseDeclaratorWithAttrs(base)
+	return name, ts
+}
+
+func (p *Parser) parseDeclaratorWithAttrs(base TypeSpec) (string, TypeSpec, gccAttrs) {
+	ts := base
+	for p.tok.Type == lexer.OP_STAR {
+		ts.Pointers++
+		ts.Size = 8
+		p.advance()
+		for p.tok.Type == lexer.KW_CONST || p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_RESTRICT {
+			p.advance()
+		}
+	}
+	name := ""
+	if p.tok.Type == lexer.LPAREN {
+		p.advance()
+		var inner TypeSpec
+		name, inner = p.parseDeclarator(TypeSpec{Base: ts.Base, Size: ts.Size, IsFloat: ts.IsFloat, IsUnsigned: ts.IsUnsigned, IsInt128: ts.IsInt128, IsComplex: ts.IsComplex})
+		ts.Pointers += inner.Pointers
+		if inner.ArrayLen != 0 || inner.ArrayLenExpr != nil {
+			ts.ArrayLen = inner.ArrayLen
+			ts.ArrayLenExpr = inner.ArrayLenExpr
+			ts.ElemSize = inner.ElemSize
+			ts.Size = inner.Size
+		} else if ts.Pointers > 0 {
+			ts.Size = 8
+		}
+		if p.tok.Type == lexer.RPAREN {
+			p.advance()
+		}
+	} else if p.tok.Type == lexer.IDENTIFIER || p.tok.Type == lexer.KW_BOOL {
+		name = p.tok.Value
+		p.advance()
+	}
+	for {
+		if p.tok.Type == lexer.LBRACKET {
+			baseElem := ts.Size
+			if ts.Pointers > 0 && ts.ArrayLen == 0 {
+				baseElem = 8
+			}
+			var dims []int
+			var firstLenExpr Expr
+			for p.tok.Type == lexer.LBRACKET {
+				p.advance()
+				alen := -1
+				if p.tok.Type != lexer.RBRACKET {
+					e := p.parseExpr()
+					if v, ok := constIntVal(e); ok {
+						alen = int(v)
+					} else {
+						alen = -1
+						if firstLenExpr == nil {
+							firstLenExpr = e
+						}
+					}
+				}
+				if p.tok.Type == lexer.RBRACKET {
+					p.advance()
+				}
+				dims = append(dims, alen)
+			}
+			if len(dims) == 1 {
+				ts.ElemSize = baseElem
+				ts.ArrayLen = dims[0]
+				ts.ArrayLenExpr = firstLenExpr
+				if dims[0] > 0 {
+					ts.Size = baseElem * dims[0]
+				}
+			} else {
+				rowSz := baseElem
+				for _, d := range dims[1:] {
+					if d > 0 {
+						rowSz *= d
+					}
+				}
+				ts.ArrayDims = dims
+				ts.ElemSize = rowSz
+				ts.ArrayLen = dims[0]
+				ts.ArrayLenExpr = firstLenExpr
+				if dims[0] > 0 {
+					ts.Size = rowSz * dims[0]
+				}
+			}
+			continue
+		}
+		if p.tok.Type == lexer.LPAREN {
+			p.skipBalanced('(', ')')
+			if ts.Pointers == 0 {
+				ts.Pointers = 1
+			}
+			if ts.ArrayLen > 0 {
+				ts.ElemSize = 8
+				ts.Size = 8 * ts.ArrayLen
+			} else if ts.ArrayLen == 0 {
+				ts.Size = 8
+			}
+			continue
+		}
+		break
+	}
+	attrs := p.skipExtAttrs()
+	return name, ts, attrs
+}
+
+func (p *Parser) skipToSemi() {
+	depth := 0
+	for p.tok.Type != lexer.EOF {
+		if p.tok.Type == lexer.LBRACE {
+			depth++
+		}
+		if p.tok.Type == lexer.RBRACE {
+			if depth == 0 {
+				p.advance()
+				return
+			}
+			depth--
+		}
+		if p.tok.Type == lexer.SEMICOLON && depth == 0 {
+			p.advance()
+			return
+		}
+		p.advance()
+	}
+}
+
+func (p *Parser) parseTypeSpec() TypeSpec {
+	return p.parseTypeSpecInner(true)
+}
+
+func (p *Parser) parseTypeSpecInner(consumePtrs bool) TypeSpec {
+	ts := TypeSpec{Base: "int", Pointers: 0}
+
+	for {
+		switch p.tok.Type {
+		case lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_CONST,
+			lexer.KW_ATOMIC, lexer.KW_THREAD_LOCAL, lexer.KW_REGISTER,
+			lexer.KW_STATIC, lexer.KW_CONSTEXPR:
+			p.advance()
+		case lexer.KW_ALIGNAS:
+			p.advance()
+			if p.match(lexer.LPAREN) {
+				if p.isTypeKeyword() {
+					ats := p.parseTypeSpec()
+					if ats.Size > ts.Align {
+						ts.Align = ats.Size
+					}
+				} else {
+					ex := p.parseExpr()
+					if v, ok := constIntVal(ex); ok && int(v) > ts.Align {
+						ts.Align = int(v)
+					}
+				}
+				p.expect(lexer.RPAREN)
+			}
+		default:
+			goto doneQuals
+		}
+	}
+doneQuals:
 
 	// Check for unsigned/signed modifier
 	isUnsigned := false
@@ -249,6 +644,10 @@ func (p *Parser) parseTypeSpec() TypeSpec {
 
 	// Check for base type keywords
 	switch p.tok.Type {
+	case lexer.KW_AUTO:
+		ts.Base = "auto"
+		p.advance()
+		goto parsePointers
 	case lexer.KW_VOID:
 		ts.Base = "void"
 		p.advance()
@@ -281,12 +680,106 @@ func (p *Parser) parseTypeSpec() TypeSpec {
 	case lexer.KW_INT:
 		ts.Base = "int"
 		p.advance()
+	case lexer.KW_INT128:
+		ts.Base = "int128"
+		ts.IsInt128 = true
+		p.advance()
+	case lexer.KW_UINT128:
+		ts.Base = "int128"
+		ts.IsInt128 = true
+		isUnsigned = true
+		p.advance()
+	case lexer.KW_FLOAT:
+		ts.Base = "float"
+		ts.IsFloat = true
+		p.advance()
+		if p.tok.Type == lexer.KW_COMPLEX {
+			p.advance()
+			ts.Base = "complex_float"
+			ts.IsFloat = false
+			ts.IsComplex = true
+			ts.Size = 8
+			goto parsePointers
+		}
+	case lexer.KW_DOUBLE:
+		ts.Base = "double"
+		ts.IsFloat = true
+		p.advance()
+		if p.tok.Type == lexer.KW_COMPLEX {
+			p.advance()
+			ts.Base = "complex_double"
+			ts.IsFloat = false
+			ts.IsComplex = true
+			ts.Size = 16
+			goto parsePointers
+		}
+	case lexer.KW_COMPLEX:
+		p.advance()
+		if p.tok.Type == lexer.KW_FLOAT {
+			p.advance()
+			ts.Base = "complex_float"
+			ts.IsFloat = false
+			ts.IsComplex = true
+			ts.Size = 8
+		} else {
+			if p.tok.Type == lexer.KW_DOUBLE {
+				p.advance()
+			} else if p.tok.Type == lexer.KW_LONG {
+				p.advance()
+				if p.tok.Type == lexer.KW_DOUBLE {
+					p.advance()
+				}
+			}
+			ts.Base = "complex_double"
+			ts.IsFloat = false
+			ts.IsComplex = true
+			ts.Size = 16
+		}
+		goto parsePointers
+	case lexer.KW_BITINT:
+		p.advance()
+		p.expect(lexer.LPAREN)
+		n := 64
+		if p.tok.Type == lexer.INTEGER {
+			v, _ := strconv.ParseInt(p.tok.Value, 0, 64)
+			n = int(v)
+			p.advance()
+		}
+		p.expect(lexer.RPAREN)
+		ts.Base = "int"
+		if n <= 8 {
+			ts.Size = 1
+		} else if n <= 16 {
+			ts.Size = 2
+		} else if n <= 32 {
+			ts.Size = 4
+		} else {
+			ts.Size = 8
+		}
+		goto parsePointers
 	case lexer.KW_LONG:
 		ts.Base = "long"
 		p.advance()
-		// optional 'long' (long long) or 'int' after long
+		if p.tok.Type == lexer.KW_DOUBLE {
+			p.advance()
+			if p.tok.Type == lexer.KW_COMPLEX {
+				p.advance()
+				ts.Base = "complex_double"
+				ts.IsFloat = false
+				ts.IsComplex = true
+				ts.Size = 16
+				goto parsePointers
+			}
+			ts.Base = "ldouble"
+			ts.IsFloat = true
+			ts.Size = 16
+			goto parsePointers
+		}
 		if p.tok.Type == lexer.KW_LONG {
 			p.advance()
+			if p.tok.Type == lexer.KW_INT {
+				p.advance()
+			}
 		} else if p.tok.Type == lexer.KW_INT {
 			p.advance()
 		}
@@ -295,6 +788,9 @@ func (p *Parser) parseTypeSpec() TypeSpec {
 		goto parsePointers
 	case lexer.KW_UNION:
 		ts = p.parseStructUnion("union")
+		goto parsePointers
+	case lexer.KW_ENUM:
+		ts = p.parseEnumType()
 		goto parsePointers
 case lexer.IDENTIFIER:
 		if p.types != nil {
@@ -305,19 +801,25 @@ case lexer.IDENTIFIER:
 				goto parsePointers
 			}
 		}
-		// If we already consumed 'unsigned', this identifier is the
-		// variable name (unsigned int is the default), not a type name.
-		if isUnsigned {
-			break // fall through to handle "unsigned" alone
+		if p.tok.Value == "__builtin_va_list" || p.tok.Value == "__gnuc_va_list" {
+			ts.Base = "void"
+			ts.Pointers = 1
+			ts.Size = 8
+			p.advance()
+			goto parsePointers
+		}
+		// If we already consumed 'unsigned'/'signed', this identifier is the
+		// variable name (unsigned/signed int is the default), not a type name.
+		if isUnsigned || isSignedKw {
+			break // fall through to handle "unsigned"/"signed" alone
 		}
 		p.errorExpected("expected type specifier")
 		return ts
 	default:
-		if !isUnsigned {
+		if !isUnsigned && !isSignedKw {
 			p.errorExpected("expected type specifier")
 			return ts
 		}
-		// "unsigned" alone means unsigned int
 	}
 
 	if isUnsigned {
@@ -335,10 +837,18 @@ case lexer.IDENTIFIER:
 	}
 
 parsePointers:
-	// Parse pointer stars
+	for p.tok.Type == lexer.KW_CONST || p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_RESTRICT {
+		p.advance()
+	}
+	if !consumePtrs {
+		return ts
+	}
 	for p.tok.Type == lexer.OP_STAR {
 		ts.Pointers++
 		p.advance()
+		for p.tok.Type == lexer.KW_CONST || p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_RESTRICT {
+			p.advance()
+		}
 	}
 	// Array brackets: type name[expr] — consume [expr] and treat as pointer
 	for p.tok.Type == lexer.LBRACKET {
@@ -347,45 +857,87 @@ parsePointers:
 			elem = 8
 		}
 		p.advance()
-		p.parseExpr()
+		for p.tok.Type == lexer.KW_STATIC || p.tok.Type == lexer.KW_CONST ||
+			p.tok.Type == lexer.KW_RESTRICT || p.tok.Type == lexer.KW_VOLATILE {
+			p.advance()
+		}
+		alen := -1
+		var lenExpr Expr
+		if p.tok.Type == lexer.OP_STAR && p.peekToken().Type == lexer.RBRACKET {
+			p.advance() // C99 [*] VLA prototype
+		} else if p.tok.Type != lexer.RBRACKET {
+			e := p.parseExpr()
+			if v, ok := constIntVal(e); ok {
+				alen = int(v)
+			} else {
+				alen = -1
+				lenExpr = e
+			}
+		}
 		p.expect(lexer.RBRACKET)
 		ts.ElemSize = elem
+		ts.ArrayLen = alen
+		ts.ArrayLenExpr = lenExpr
 		ts.Pointers++
+		if alen > 0 {
+			ts.Size = elem * alen
+		} else {
+			ts.Size = 8
+		}
+	}
+	if ts.Pointers > 0 && ts.ArrayLen == 0 {
 		ts.Size = 8
 	}
-	// Pointer types are always 8 bytes on amd64
-	if ts.Pointers > 0 {
-		ts.Size = 8
-	}
-	return ts}
+	return ts
+}
 
-func (p *Parser) parseFunction(ts TypeSpec, name string) *FunctionDecl {
+func (p *Parser) parseFunction(ts TypeSpec, name string, leadingAttrs gccAttrs) *FunctionDecl {
 	p.expect(lexer.LPAREN) // (
-	params := p.parseParamList()
+	params, isVariadic := p.parseParamList()
 	p.expect(lexer.RPAREN) // )
 	// Parse optional __attribute__ after function declarator
-	aliasTarget := p.parseGccAttributes()
+	attrs := mergeAttrs(leadingAttrs, p.parseGccAttributes())
 	// Function declaration (prototype) ends with ;
 	if p.tok.Type == lexer.SEMICOLON {
 		p.advance()
-		return &FunctionDecl{Type: ts, Name: name, Params: params, Body: nil, Alias: aliasTarget}
+		return &FunctionDecl{
+			Type:          ts,
+			Name:          name,
+			Params:        params,
+			Body:          nil,
+			IsVariadic:    isVariadic,
+			Alias:         attrs.Alias,
+			IsConstructor: attrs.IsConstructor,
+			IsDestructor:  attrs.IsDestructor,
+			IsWeak:        attrs.IsWeak,
+		}
 	}
 	body := p.parseCompoundStmt()
-	return &FunctionDecl{Type: ts, Name: name, Params: params, Body: body, Alias: aliasTarget}
+	return &FunctionDecl{
+		Type:          ts,
+		Name:          name,
+		Params:        params,
+		Body:          body,
+		IsVariadic:    isVariadic,
+		Alias:         attrs.Alias,
+		IsConstructor: attrs.IsConstructor,
+		IsDestructor:  attrs.IsDestructor,
+		IsWeak:        attrs.IsWeak,
+	}
 }
-func (p *Parser) parseParamList() []ParamDecl {
+func (p *Parser) parseParamList() ([]ParamDecl, bool) {
 	var params []ParamDecl
+	isVariadic := false
 	if p.tok.Type == lexer.KW_VOID {
-		// void parameter means no parameters (K&R style int f(void))
-		// Only if void is NOT followed by * (which would be void* pointer)
-		if p.l.PeekToken().Type != lexer.OP_STAR {
+		pk := p.l.PeekToken().Type
+		if pk != lexer.OP_STAR && pk != lexer.LPAREN {
 			p.advance()
-			return params
+			return params, false
 		}
 		// void* is a pointer type, fall through to normal param parsing
 	}
 	if p.tok.Type == lexer.RPAREN {
-		return params
+		return params, false
 	}
 	for {
 		// Variadic ... (must be last parameter)
@@ -397,6 +949,7 @@ func (p *Parser) parseParamList() []ParamDecl {
 					p.advance() // third dot
 				}
 			}
+			isVariadic = true
 			break
 		}
 		if !p.isTypeKeyword() {
@@ -404,18 +957,95 @@ func (p *Parser) parseParamList() []ParamDecl {
 			break
 		}
 		pts := p.parseTypeSpec()
-		if p.tok.Type != lexer.IDENTIFIER {
-			p.errorExpected("expected parameter name")
-			break
+		pname := ""
+		if p.tok.Type == lexer.LPAREN {
+			pts.Pointers++
+			pts.Size = 8
+			depth := 0
+			for p.tok.Type != lexer.EOF {
+				if p.tok.Type == lexer.COMMA && depth == 0 {
+					break
+				}
+				if p.tok.Type == lexer.IDENTIFIER && pname == "" {
+					pname = p.tok.Value
+				}
+				if p.tok.Type == lexer.LPAREN || p.tok.Type == lexer.LBRACKET {
+					depth++
+					p.advance()
+					continue
+				}
+				if p.tok.Type == lexer.RPAREN || p.tok.Type == lexer.RBRACKET {
+					if depth > 0 {
+						depth--
+						p.advance()
+						if depth == 0 && p.tok.Type == lexer.LPAREN {
+							continue
+						}
+						if depth == 0 {
+							break
+						}
+						continue
+					}
+					break
+				}
+				p.advance()
+			}
+		} else if p.tok.Type == lexer.IDENTIFIER {
+			pname = p.tok.Value
+			p.advance()
+			if p.tok.Type == lexer.LPAREN {
+				pts.Pointers++
+				pts.Size = 8
+				p.skipBalanced('(', ')')
+			}
 		}
-		pname := p.tok.Value
-		p.advance()
+		// Array parameter decay: T a[N], T a[], T a[static N], T a[][M] -> pointer
+		if p.tok.Type == lexer.LBRACKET {
+			var innerDims []int
+			first := true
+			for p.tok.Type == lexer.LBRACKET {
+				p.advance()
+				for p.tok.Type == lexer.KW_STATIC || p.tok.Type == lexer.KW_CONST ||
+					p.tok.Type == lexer.KW_RESTRICT || p.tok.Type == lexer.KW_VOLATILE {
+					p.advance()
+				}
+				dim := 0
+				if p.tok.Type == lexer.OP_STAR && p.peekToken().Type == lexer.RBRACKET {
+					p.advance() // C99 [*] VLA prototype
+				} else if p.tok.Type != lexer.RBRACKET {
+					e := p.parseExpr()
+					if v, ok := constIntVal(e); ok {
+						dim = int(v)
+					}
+				}
+				if p.tok.Type == lexer.RBRACKET {
+					p.advance()
+				}
+				if !first {
+					innerDims = append(innerDims, dim)
+				}
+				first = false
+			}
+			if len(innerDims) > 0 {
+				rowSz := pts.Size
+				for _, d := range innerDims {
+					if d > 0 {
+						rowSz *= d
+					}
+				}
+				pts.ElemSize = rowSz
+				pts.ArrayDims = innerDims
+			}
+			pts.Pointers++
+			pts.Size = 8
+		}
+		p.skipExtAttrs()
 		params = append(params, ParamDecl{Type: pts, Name: pname})
 		if !p.match(lexer.COMMA) {
 			break
 		}
 	}
-	return params
+	return params, isVariadic
 }
 
 // peekType returns a copy of the current token's type (syntactic peek, no lookahead).
@@ -426,8 +1056,18 @@ func (p *Parser) inferType(expr Expr, hint TypeSpec) TypeSpec {
 	ts := TypeSpec{Base: "int", Size: 4, Pointers: 0}
 	switch e := expr.(type) {
 	case *IntegerExpr:
-		ts.Base = "int"
-		ts.Size = 4
+		if e.IsLong {
+			ts.Base = "long"
+			ts.Size = 8
+		} else {
+			ts.Base = "int"
+			ts.Size = 4
+		}
+		ts.IsUnsigned = e.IsUnsigned
+	case *FloatExpr:
+		ts.Base = "double"
+		ts.Size = 8
+		ts.IsFloat = true
 	case *StringExpr:
 		ts.Base = "char"
 		ts.Pointers = 1
@@ -473,7 +1113,27 @@ func (p *Parser) peekType() lexer.TokenType {
 // ----- statements -----
 
 func (p *Parser) parseStatement() Stmt {
+	if p.tok.Type == lexer.KW_ATTRIBUTE {
+		p.parseGccAttributes()
+		p.match(lexer.SEMICOLON)
+		return &ExprStmt{}
+	}
+	if p.tok.Type == lexer.IDENTIFIER && p.l.PeekToken().Type == lexer.COLON {
+		name := p.tok.Value
+		p.advance()
+		p.expect(lexer.COLON)
+		return &LabelStmt{Name: name, Stmt: p.parseStatement()}
+	}
 	switch p.tok.Type {
+	case lexer.KW_CASE:
+		p.advance()
+		p.parseAssignmentExpr()
+		p.expect(lexer.COLON)
+		return p.parseStatement()
+	case lexer.KW_DEFAULT:
+		p.advance()
+		p.expect(lexer.COLON)
+		return p.parseStatement()
 	case lexer.LBRACE:
 		return p.parseCompoundStmt()
 	case lexer.KW_IF:
@@ -508,15 +1168,33 @@ func (p *Parser) parseStatement() Stmt {
 		return &GotoStmt{Label: label}
 	case lexer.KW_ASM:
 		p.advance()
-		p.expect(lexer.LPAREN)
-		if p.tok.Type != lexer.STRING {
-			p.errorExpected("expected string literal in asm")
-			return &ExprStmt{}
+		p.skipExt()
+		for p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_INLINE || p.tok.Type == lexer.KW_GOTO {
+			p.advance()
 		}
-		asmStr := p.tok.Value
-		p.advance()
-		p.expect(lexer.RPAREN)
-		p.expect(lexer.SEMICOLON)
+		p.skipExt()
+		p.expect(lexer.LPAREN)
+		asmStr := ""
+		if p.tok.Type == lexer.STRING {
+			asmStr = p.tok.Value
+			p.advance()
+		}
+		depth := 1
+		for depth > 0 && p.tok.Type != lexer.EOF {
+			if p.tok.Type == lexer.LPAREN {
+				depth++
+			}
+			if p.tok.Type == lexer.RPAREN {
+				depth--
+			}
+			if depth > 0 {
+				p.advance()
+			}
+		}
+		if p.tok.Type == lexer.RPAREN {
+			p.advance()
+		}
+		p.match(lexer.SEMICOLON)
 		return &AsmStmt{Asm: asmStr}
 	case lexer.SEMICOLON:
 		p.advance()
@@ -534,11 +1212,27 @@ func (p *Parser) parseCompoundStmt() *CompoundStmt {
 	p.expect(lexer.LBRACE)
 	cs := &CompoundStmt{}
 	for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
-		// Skip __extension__ which may precede declarations or expressions
-		if p.tok.Type == lexer.KW_EXTENSION {
+		isStatic := false
+		for p.tok.Type == lexer.KW_EXTENSION || p.tok.Type == lexer.KW_STATIC ||
+			p.tok.Type == lexer.KW_REGISTER || p.tok.Type == lexer.KW_INLINE ||
+			p.tok.Type == lexer.KW_NORETURN {
+			if p.tok.Type == lexer.KW_STATIC {
+				isStatic = true
+			}
 			p.advance()
 		}
-		if p.tok.Type == lexer.IDENTIFIER {			// Check if next token is ':' for label statement (requires lexer lookahead)
+		p.skipExt()
+		if p.tok.Type == lexer.KW_ATTRIBUTE {
+			p.parseGccAttributes()
+			p.match(lexer.SEMICOLON)
+			continue
+		}
+		if p.tok.Type == lexer.KW_TYPEDEF {
+			p.parseTypedef()
+			continue
+		}
+		if p.tok.Type == lexer.IDENTIFIER {
+			// Check if next token is ':' for label statement (requires lexer lookahead)
 			nextTok := p.l.PeekToken()
 			if nextTok.Type == lexer.COLON {
 				// This is a label: label: stmt
@@ -547,44 +1241,15 @@ func (p *Parser) parseCompoundStmt() *CompoundStmt {
 				p.expect(lexer.COLON) // consume :
 				stmt := p.parseStatement()
 				cs.Items = append(cs.Items, StmtOrDecl{Stmt: &LabelStmt{Name: labelName, Stmt: stmt}})
+			} else if p.isTypeKeyword() {
+				cs.Items = append(cs.Items, p.parseLocalDeclList(isStatic)...)
 			} else {
 				// Not a label, treat as expression statement
 				stmt := p.parseStatement()
 				cs.Items = append(cs.Items, StmtOrDecl{Stmt: stmt})
 			}
 		} else if p.isTypeKeyword() {
-			// Variable declaration
-			ts := p.parseTypeSpec()
-			if p.tok.Type != lexer.IDENTIFIER {
-				p.errorExpected("expected identifier")
-				p.advance()
-				continue
-			}
-			vname := p.tok.Value
-			p.advance()
-			// Array declaration: type name[expr] — treat as pointer
-			if p.tok.Type == lexer.LBRACKET {
-				elem := ts.Size
-				if ts.Pointers > 0 {
-					elem = 8
-				}
-				p.advance()
-				p.parseExpr()
-				p.expect(lexer.RBRACKET)
-				ts.ElemSize = elem
-				ts.Pointers++
-				ts.Size = 8
-			}
-		var init Expr
-			if p.match(lexer.OP_ASSIGN) {				init = p.parseInitOrExpr()
-			}			// auto type deduction: if Base is empty/auto, infer from init
-			if (ts.Base == "" || ts.Base == "auto") && init != nil {
-				ts = p.inferType(init, ts)
-			}
-			p.expect(lexer.SEMICOLON)
-			cs.Items = append(cs.Items, StmtOrDecl{
-				Decl: &VarDecl{Type: ts, Name: vname, Init: init},
-			})
+			cs.Items = append(cs.Items, p.parseLocalDeclList(isStatic)...)
 		} else {
 			stmt := p.parseStatement()
 			cs.Items = append(cs.Items, StmtOrDecl{Stmt: stmt})
@@ -592,6 +1257,38 @@ func (p *Parser) parseCompoundStmt() *CompoundStmt {
 	}
 	p.expect(lexer.RBRACE)
 	return cs
+}
+
+func (p *Parser) parseLocalDeclList(isStatic bool) []StmtOrDecl {
+	base := p.parseTypeSpecInner(false)
+	var items []StmtOrDecl
+	if p.tok.Type == lexer.SEMICOLON {
+		p.advance()
+		return items
+	}
+	for {
+		ts := base
+		vname, ts := p.parseDeclarator(ts)
+		if vname == "" {
+			p.errorExpected("expected identifier")
+			p.skipToSemi()
+			return items
+		}
+		var init Expr
+		if p.match(lexer.OP_ASSIGN) {
+			init = p.parseInitOrExpr()
+			ts = inferArrayLenFromInit(ts, init)
+		}
+		if (ts.Base == "" || ts.Base == "auto") && init != nil {
+			ts = p.inferType(init, ts)
+		}
+		items = append(items, StmtOrDecl{Decl: &VarDecl{Type: ts, Name: vname, Init: init, IsStatic: isStatic}})
+		if !p.match(lexer.COMMA) {
+			break
+		}
+	}
+	p.expect(lexer.SEMICOLON)
+	return items
 }
 
 func (p *Parser) parseIfStmt() Stmt {
@@ -670,13 +1367,15 @@ func (p *Parser) parseReturnStmt() Stmt {
 func (p *Parser) parseTypedef() Node {
 	p.advance() // consume 'typedef'
 	ts := p.parseTypeSpec()
-	if p.tok.Type != lexer.IDENTIFIER {
+	p.skipExt()
+	alias, ts := p.parseDeclarator(ts)
+	if alias == "" {
 		p.errorExpected("expected identifier after type in typedef")
+		p.skipToSemi()
 		return nil
 	}
-	alias := p.tok.Value
-	p.advance()
-	p.expect(lexer.SEMICOLON)
+	p.skipExt()
+	p.match(lexer.SEMICOLON)
 	if p.types == nil {
 		p.types = make(map[string]TypeSpec)
 	}
@@ -725,7 +1424,7 @@ func (p *Parser) parseStructUnion(base string) TypeSpec {
 	}
 
 	// Optional tag name
-	if p.tok.Type == lexer.IDENTIFIER && !p.isTypeKeyword() {
+	if p.tok.Type == lexer.IDENTIFIER {
 		ts.Tag = p.tok.Value
 		p.advance()
 		// If we already have this tag in the structs map and no body follows, return it
@@ -741,38 +1440,82 @@ func (p *Parser) parseStructUnion(base string) TypeSpec {
 		p.advance() // consume {
 		var fields []FieldDecl
 		off := 0
+		bitUnitOff := -1
+		bitUnitSize := 0
+		bitPos := 0
 		for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
 			if !p.isTypeKeyword() {
 				p.errorExpected("expected field type in struct/union")
 				break
 			}
-			ft := p.parseTypeSpec()
-			if p.tok.Type != lexer.IDENTIFIER {
-				p.errorExpected("expected field name")
-				break
+			baseFT := p.parseTypeSpecInner(false)
+			for {
+				ft := baseFT
+				fname, ft := p.parseDeclarator(ft)
+				if fname == "" && p.tok.Type != lexer.COLON && p.tok.Type != lexer.SEMICOLON && p.tok.Type != lexer.COMMA {
+					p.errorExpected("expected field name")
+					break
+				}
+				if p.tok.Type == lexer.COLON {
+					p.advance()
+					ex := p.parseAssignmentExpr()
+					if w, ok := constIntVal(ex); ok {
+						ft.BitWidth = int(w)
+					}
+				}
+				if base == "struct" {
+					if ft.BitWidth > 0 {
+						unitSz := ft.Size
+						if unitSz < 1 {
+							unitSz = 4
+						}
+						unitBits := unitSz * 8
+						if bitUnitOff < 0 || bitUnitSize != unitSz || bitPos+ft.BitWidth > unitBits {
+							align := fieldAlignOf(ft, ts.IsPacked)
+							if align > 1 {
+								off += (align - (off % align)) % align
+							}
+							bitUnitOff = off
+							bitUnitSize = unitSz
+							bitPos = 0
+							off += unitSz
+						}
+						fields = append(fields, FieldDecl{Type: ft, Name: fname, Off: bitUnitOff, BitOff: bitPos})
+						bitPos += ft.BitWidth
+					} else {
+						bitUnitOff = -1
+						bitPos = 0
+						align := fieldAlignOf(ft, ts.IsPacked)
+						if align > 1 {
+							off += (align - (off % align)) % align
+						}
+						if fname == "" && (ft.Base == "struct" || ft.Base == "union") && ft.Pointers == 0 && ft.ArrayLen == 0 {
+							for _, sub := range ft.Fields {
+								sub.Off += off
+								fields = append(fields, sub)
+							}
+						} else {
+							fields = append(fields, FieldDecl{Type: ft, Name: fname, Off: off})
+						}
+						off += ft.Size
+					}
+				} else {
+					if fname == "" && (ft.Base == "struct" || ft.Base == "union") && ft.Pointers == 0 && ft.ArrayLen == 0 {
+						for _, sub := range ft.Fields {
+							fields = append(fields, sub)
+						}
+					} else {
+						fields = append(fields, FieldDecl{Type: ft, Name: fname, Off: 0})
+					}
+					if ft.Size > off {
+						off = ft.Size
+					}
+				}
+				if !p.match(lexer.COMMA) {
+					break
+				}
 			}
-			fname := p.tok.Value
-			p.advance()
 			p.expect(lexer.SEMICOLON)
-		if base == "struct" {
-				// Align field to its natural alignment (unless packed)
-				align := ft.Size
-				if ts.IsPacked {
-					align = 1 // no padding
-				}
-				if align > 1 {
-					// Pad to alignment boundary
-					padding := (align - (off % align)) % align
-					off += padding
-				}
-				fields = append(fields, FieldDecl{Type: ft, Name: fname, Off: off})
-				off += ft.Size			} else {
-				// union: all fields start at offset 0
-				fields = append(fields, FieldDecl{Type: ft, Name: fname, Off: 0})
-				if ft.Size > off {
-					off = ft.Size
-				}
-			}
 		}
 		p.expect(lexer.RBRACE)
 		ts.Fields = fields
@@ -780,7 +1523,7 @@ func (p *Parser) parseStructUnion(base string) TypeSpec {
 		if base == "struct" && !ts.IsPacked && len(fields) > 0 {
 			maxAlign := 1
 			for _, f := range fields {
-				a := f.Type.Size
+				a := fieldAlignOf(f.Type, false)
 				if a > maxAlign {
 					maxAlign = a
 				}
@@ -841,37 +1584,92 @@ func (p *Parser) parseStructUnion(base string) TypeSpec {
 			}
 			p.structs[ts.Tag] = ts
 		}
-	} else if ts.Tag != "" && p.structs != nil {
-		// Tag name without body — look up existing definition
-		if existing, ok := p.structs[ts.Tag]; ok {
-			return existing
+	} else if ts.Tag != "" {
+		if p.structs != nil {
+			if existing, ok := p.structs[ts.Tag]; ok {
+				return existing
+			}
+		} else {
+			p.structs = make(map[string]TypeSpec)
 		}
-		p.errorExpected("unknown struct/union tag '%s'", ts.Tag)
+		p.structs[ts.Tag] = ts
 	}
 	return ts
 }
-func (p *Parser) parseEnum() {
+func fieldAlignOf(ft TypeSpec, packed bool) int {
+	if packed {
+		return 1
+	}
+	if ft.Align > 0 {
+		return ft.Align
+	}
+	if ft.Pointers > 0 && ft.ArrayLen == 0 {
+		return 8
+	}
+	if ft.ArrayLen != 0 && ft.ElemSize > 0 {
+		a := ft.ElemSize
+		if a > 8 {
+			a = 8
+		}
+		return a
+	}
+	if ft.Base == "struct" || ft.Base == "union" {
+		m := 1
+		for _, sub := range ft.Fields {
+			if sa := fieldAlignOf(sub.Type, ft.IsPacked); sa > m {
+				m = sa
+			}
+		}
+		return m
+	}
+	a := ft.Size
+	if a > 8 {
+		a = 8
+	}
+	if a < 1 {
+		a = 1
+	}
+	return a
+}
+
+func (p *Parser) parseEnumType() TypeSpec {
+	return p.parseEnum()
+}
+
+func (p *Parser) parseEnum() TypeSpec {
 	p.advance() // consume 'enum'
-	// optional enum name (skip it)
-	if p.tok.Type == lexer.IDENTIFIER && p.peekType() != lexer.LBRACE {
+	tag := ""
+	if p.tok.Type == lexer.IDENTIFIER || p.tok.Type == lexer.KW_BOOL {
+		tag = p.tok.Value
 		p.advance()
+	}
+	underlying := TypeSpec{Base: "int", Size: 4}
+	hasUnderlying := false
+	// C23 fixed underlying type: enum Tag : uint8_t { ... }
+	if p.tok.Type == lexer.COLON {
+		p.advance()
+		underlying = p.parseTypeSpec()
+		hasUnderlying = true
+	} else if tag != "" && p.tok.Type != lexer.LBRACE && p.enumTypes != nil {
+		if prev, ok := p.enumTypes[tag]; ok {
+			underlying = prev
+		}
 	}
 	if p.tok.Type == lexer.LBRACE {
 		p.advance() // consume {
 		p.enumVal = 0
 		for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
-			if p.tok.Type != lexer.IDENTIFIER {
+			if p.tok.Type != lexer.IDENTIFIER && p.tok.Type != lexer.KW_TRUE && p.tok.Type != lexer.KW_FALSE {
 				p.errorExpected("expected identifier in enum")
 				break
 			}
 			name := p.tok.Value
 			p.advance()
 			if p.match(lexer.OP_ASSIGN) {
-				val, err := strconv.ParseInt(p.tok.Value, 0, 64)
-				if err == nil {
-					p.enumVal = val
+				ex := p.parseAssignmentExpr()
+				if v, ok := constIntVal(ex); ok {
+					p.enumVal = v
 				}
-				p.advance()
 			}
 			if p.enums == nil {
 				p.enums = make(map[string]int64)
@@ -883,8 +1681,125 @@ func (p *Parser) parseEnum() {
 			}
 		}
 		p.expect(lexer.RBRACE)
+		if tag != "" && hasUnderlying {
+			if p.enumTypes == nil {
+				p.enumTypes = make(map[string]TypeSpec)
+			}
+			p.enumTypes[tag] = underlying
+		}
 	}
-	p.match(lexer.SEMICOLON) // optional semicolon
+	return underlying
+}
+
+func constIntVal(e Expr) (int64, bool) {
+	switch x := e.(type) {
+	case *IntegerExpr:
+		return x.Value, true
+	case *UnaryExpr:
+		v, ok := constIntVal(x.Operand)
+		if !ok {
+			return 0, false
+		}
+		switch x.Op {
+		case "!":
+			if v == 0 {
+				return 1, true
+			}
+			return 0, true
+		case "-":
+			return -v, true
+		case "~":
+			return ^v, true
+		case "+":
+			return v, true
+		}
+	case *BinaryExpr:
+		l, lok := constIntVal(x.Left)
+		r, rok := constIntVal(x.Right)
+		if !lok || !rok {
+			return 0, false
+		}
+		switch x.Op {
+		case "+":
+			return l + r, true
+		case "-":
+			return l - r, true
+		case "*":
+			return l * r, true
+		case "/":
+			if r == 0 {
+				return 0, false
+			}
+			return l / r, true
+		case "%":
+			if r == 0 {
+				return 0, false
+			}
+			return l % r, true
+		case "<<":
+			return l << uint(r), true
+		case ">>":
+			return l >> uint(r), true
+		case "&":
+			return l & r, true
+		case "|":
+			return l | r, true
+		case "^":
+			return l ^ r, true
+		case "==":
+			if l == r {
+				return 1, true
+			}
+			return 0, true
+		case "!=":
+			if l != r {
+				return 1, true
+			}
+			return 0, true
+		case "<":
+			if l < r {
+				return 1, true
+			}
+			return 0, true
+		case "<=":
+			if l <= r {
+				return 1, true
+			}
+			return 0, true
+		case ">":
+			if l > r {
+				return 1, true
+			}
+			return 0, true
+		case ">=":
+			if l >= r {
+				return 1, true
+			}
+			return 0, true
+		case "&&":
+			if l != 0 && r != 0 {
+				return 1, true
+			}
+			return 0, true
+		case "||":
+			if l != 0 || r != 0 {
+				return 1, true
+			}
+			return 0, true
+		}
+	case *ConditionalExpr:
+		c, ok := constIntVal(x.Cond)
+		if !ok {
+			return 0, false
+		}
+		if c != 0 {
+			return constIntVal(x.Then)
+		}
+		return constIntVal(x.Else)
+	case *CastExpr:
+		return constIntVal(x.Operand)
+	}
+	return 0, false
 }
 
 func (p *Parser) parseSwitchStmt() Stmt {
@@ -895,6 +1810,10 @@ func (p *Parser) parseSwitchStmt() Stmt {
 	p.expect(lexer.LBRACE)
 	var cases []CaseClause
 	var defaultStmt Stmt
+	var preamble Stmt
+	if p.tok.Type != lexer.KW_CASE && p.tok.Type != lexer.KW_DEFAULT && p.tok.Type != lexer.RBRACE {
+		preamble = p.parseSwitchBody()
+	}
 	for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
 		if p.tok.Type == lexer.KW_CASE {
 			p.advance()
@@ -907,27 +1826,24 @@ func (p *Parser) parseSwitchStmt() Stmt {
 			p.expect(lexer.COLON)
 			defaultStmt = p.parseSwitchBody()
 		} else {
-			p.errorExpected("expected case or default in switch")
-			break
+			if p.tok.Type != lexer.RBRACE {
+				p.advance()
+			}
 		}
 	}
 	p.expect(lexer.RBRACE)
-	return &SwitchStmt{Cond: cond, Cases: cases, Default: defaultStmt}
+	return &SwitchStmt{Cond: cond, Cases: cases, Default: defaultStmt, Preamble: preamble}
 }
 
 // parseSwitchBody parses statements until case, default, or end of switch.
 func (p *Parser) parseSwitchBody() Stmt {
 	cs := &CompoundStmt{}
 	for p.tok.Type != lexer.KW_CASE && p.tok.Type != lexer.KW_DEFAULT && p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
+		for p.tok.Type == lexer.KW_STATIC || p.tok.Type == lexer.KW_EXTENSION || p.tok.Type == lexer.KW_REGISTER {
+			p.advance()
+		}
 		if p.isTypeKeyword() {
-			ts := p.parseTypeSpec()
-			if p.tok.Type == lexer.IDENTIFIER {
-				vname := p.tok.Value; p.advance()
-				var init Expr
-				if p.match(lexer.OP_ASSIGN) { init = p.parseInitOrExpr() }
-				p.expect(lexer.SEMICOLON)
-				cs.Items = append(cs.Items, StmtOrDecl{Decl: &VarDecl{Type: ts, Name: vname, Init: init}})
-			}
+			cs.Items = append(cs.Items, p.parseLocalDeclList(false)...)
 		} else {
 			cs.Items = append(cs.Items, StmtOrDecl{Stmt: p.parseStatement()})
 		}
@@ -961,41 +1877,53 @@ func (p *Parser) parseCommaExpr() Expr {
 	return left
 }
 
-// Compound assignment operator → operator map
+// Compound assignment operator → compound operator string
 var compoundOps = map[lexer.TokenType]string{
-	lexer.OP_ADD_ASSIGN: "+",
-	lexer.OP_SUB_ASSIGN: "-",
-	lexer.OP_MUL_ASSIGN: "*",
-	lexer.OP_DIV_ASSIGN: "/",
-	lexer.OP_MOD_ASSIGN: "%",
-	lexer.OP_AND_ASSIGN: "&",
-	lexer.OP_OR_ASSIGN:  "|",
-	lexer.OP_XOR_ASSIGN: "^",
-	lexer.OP_SHL_ASSIGN: "<<",
-	lexer.OP_SHR_ASSIGN: ">>",
+	lexer.OP_ADD_ASSIGN: "+=",
+	lexer.OP_SUB_ASSIGN: "-=",
+	lexer.OP_MUL_ASSIGN: "*=",
+	lexer.OP_DIV_ASSIGN: "/=",
+	lexer.OP_MOD_ASSIGN: "%=",
+	lexer.OP_AND_ASSIGN: "&=",
+	lexer.OP_OR_ASSIGN:  "|=",
+	lexer.OP_XOR_ASSIGN: "^=",
+	lexer.OP_SHL_ASSIGN: "<<=",
+	lexer.OP_SHR_ASSIGN: ">>=",
 }
 
-// parseGccAttributes consumes optional __attribute__((...)) after a declaration.
-// Returns the alias target if __attribute__((alias("target"))) is found, "" otherwise.
+// parseGccAttributes consumes optional __attribute__((...)) after or before a declaration.
 // Unknown attributes are silently skipped.
-func (p *Parser) parseGccAttributes() string {
-	aliasTarget := ""
+func (p *Parser) parseGccAttributes() gccAttrs {
+	var out gccAttrs
 	for p.tok.Type == lexer.KW_ATTRIBUTE {
 		p.advance()
 		p.expect(lexer.LPAREN) // first (
 		p.expect(lexer.LPAREN) // second (
 		// Parse comma-separated attribute list
-		for p.tok.Type != lexer.RPAREN {
+		for p.tok.Type != lexer.RPAREN && p.tok.Type != lexer.EOF {
 			if p.tok.Type == lexer.IDENTIFIER || p.tok.Type == lexer.KW_CONST ||
 				p.tok.Type == lexer.KW_EXTENSION || p.tok.Type == lexer.KW_ATTRIBUTE {
 				attrName := p.tok.Value
 				p.advance()
+				switch attrName {
+				case "constructor", "__constructor__":
+					out.IsConstructor = true
+				case "destructor", "__destructor__":
+					out.IsDestructor = true
+				case "weak", "__weak__":
+					out.IsWeak = true
+				case "packed", "__packed__":
+					out.IsPacked = true
+				}
 				// Check for parenthesized arguments
 				if p.tok.Type == lexer.LPAREN {
 					p.advance() // skip (
-					// Check for alias("target")
-					if attrName == "alias" && p.tok.Type == lexer.STRING {
-						aliasTarget = p.tok.Value
+					if (attrName == "alias" || attrName == "__alias__") && p.tok.Type == lexer.STRING {
+						out.Alias = p.tok.Value
+					} else if (attrName == "aligned" || attrName == "__aligned__") && p.tok.Type == lexer.INTEGER {
+						if v, err := strconv.ParseInt(p.tok.Value, 0, 64); err == nil && int(v) > out.Align {
+							out.Align = int(v)
+						}
 					}
 					// Skip until matching )
 					depth := 1
@@ -1025,40 +1953,51 @@ func (p *Parser) parseGccAttributes() string {
 		p.expect(lexer.RPAREN) // closing attribute list )
 		p.expect(lexer.RPAREN) // closing attribute specifier )
 	}
-	return aliasTarget
+	return out
 }
 // parseInitOrExpr parses an initializer: either { expr, ... } or a single expression.
 func (p *Parser) parseInitOrExpr() Expr {
 	if p.tok.Type == lexer.LBRACE {
 		p.advance()
 		var items []Expr
+		var desigs []InitDesignator
 		for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
-			// Check for designated initializer: .field = or [index] =
+			var desig InitDesignator
 			if p.tok.Type == lexer.OP_DOT {
-				// .field = value  —  designated initializer
-				// Consume .field and the =, then parse the value
 				p.advance() // consume .
-				p.expect(lexer.IDENTIFIER) // field name
+				if p.tok.Type == lexer.IDENTIFIER {
+					desig.Field = p.tok.Value
+				}
+				p.expect(lexer.IDENTIFIER)
 				p.expect(lexer.OP_ASSIGN)
-				items = append(items, p.parseAssignmentExpr())
+				items = append(items, p.parseInitOrExpr())
+				desigs = append(desigs, desig)
 			} else if p.tok.Type == lexer.LBRACKET {
-				// [index] = value — array designated initializer
 				p.advance() // consume [
-				p.parseExpr() // index
+				idxExpr := p.parseExpr()
 				p.expect(lexer.RBRACKET)
 				p.expect(lexer.OP_ASSIGN)
-				items = append(items, p.parseAssignmentExpr())
+				if v, ok := constIntVal(idxExpr); ok {
+					desig.HasIndex = true
+					desig.Index = int(v)
+				}
+				items = append(items, p.parseInitOrExpr())
+				desigs = append(desigs, desig)
+			} else if p.tok.Type == lexer.LBRACE {
+				items = append(items, p.parseInitOrExpr())
+				desigs = append(desigs, desig)
 			} else {
 				items = append(items, p.parseAssignmentExpr())
+				desigs = append(desigs, desig)
 			}
 			if p.tok.Type == lexer.COMMA {
 				p.advance()
 			}
 		}
 		p.expect(lexer.RBRACE)
-		return &InitListExpr{Items: items}
+		return &InitListExpr{Items: items, Designators: desigs}
 	}
-	return p.parseExpr()
+	return p.parseAssignmentExpr()
 }
 
 // parseAssignmentExpr parses = and compound assignments (right-associative)
@@ -1070,8 +2009,7 @@ func (p *Parser) parseAssignmentExpr() Expr {
 	} else if op, ok := compoundOps[p.tok.Type]; ok {
 		p.advance() // consume the compound assignment token
 		right := p.parseAssignmentExpr()
-		// Desugar: x += y → x = x + y
-		left = &BinaryExpr{Op: "=", Left: left, Right: &BinaryExpr{Op: op, Left: left, Right: right}}
+		left = &BinaryExpr{Op: op, Left: left, Right: right}
 	}
 	return left
 }
@@ -1274,6 +2212,12 @@ func (p *Parser) parseUnaryExpr() Expr {
 	case lexer.OP_PLUS:
 		p.advance()
 		return &UnaryExpr{Op: "+", Operand: p.parseUnaryExpr()}
+	case lexer.KW_REAL:
+		p.advance()
+		return &UnaryExpr{Op: "__real__", Operand: p.parseUnaryExpr()}
+	case lexer.KW_IMAG:
+		p.advance()
+		return &UnaryExpr{Op: "__imag__", Operand: p.parseUnaryExpr()}
 	case lexer.KW_ALIGNOF:
 		p.advance()
 		if p.match(lexer.LPAREN) {
@@ -1319,6 +2263,21 @@ func (p *Parser) parsePostfixExpr() Expr {
 		switch p.tok.Type {
 		case lexer.LPAREN:
 			p.advance()
+			if id, ok := left.(*IdentExpr); ok && (id.Name == "__builtin_va_arg" || id.Name == "va_arg") {
+				var list Expr
+				var ts TypeSpec
+				if p.tok.Type != lexer.RPAREN {
+					list = p.parseAssignmentExpr()
+					p.match(lexer.COMMA)
+					ts = p.parseTypeSpec()
+					if p.tok.Type == lexer.OP_STAR || p.tok.Type == lexer.LPAREN {
+						_, ts = p.parseDeclarator(ts)
+					}
+				}
+				p.expect(lexer.RPAREN)
+				left = &VaArgExpr{List: list, Type: ts}
+				continue
+			}
 			var args []Expr
 			if p.tok.Type != lexer.RPAREN {
 				args = p.parseExprList()
@@ -1363,21 +2322,77 @@ func (p *Parser) parsePostfixExpr() Expr {
 func (p *Parser) parsePrimaryExpr() Expr {
 	switch p.tok.Type {
 	case lexer.INTEGER:
-		val, err := strconv.ParseInt(p.tok.Value, 0, 64)
+		raw := p.tok.Value
+		suf := p.tok.Suffix
+		val, err := strconv.ParseInt(raw, 0, 64)
+		overflowedSigned64 := false
 		if err != nil {
-			p.errorAtToken("invalid integer literal %q", p.tok.Value)
+			u, err2 := strconv.ParseUint(raw, 0, 64)
+			if err2 != nil {
+				p.errorAtToken("invalid integer literal %q", raw)
+				val = 0
+			} else {
+				val = int64(u)
+				overflowedSigned64 = true
+			}
+		}
+		isUnsigned := overflowedSigned64 || strings.ContainsAny(suf, "uU")
+		isLong := overflowedSigned64 || strings.ContainsAny(suf, "lL")
+		if !isLong {
+			if isUnsigned {
+				if uint64(val) > 0xFFFFFFFF {
+					isLong = true
+				}
+			} else {
+				isHexOrOct := strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") ||
+					strings.HasPrefix(raw, "0b") || strings.HasPrefix(raw, "0B") ||
+					(len(raw) > 1 && raw[0] == '0')
+				if val > 0x7FFFFFFF || val < -0x80000000 {
+					if isHexOrOct && uint64(val) <= 0xFFFFFFFF {
+						isUnsigned = true
+					} else {
+						isLong = true
+					}
+				}
+			}
+		}
+		p.advance()
+		return &IntegerExpr{Value: val, IsUnsigned: isUnsigned, IsLong: isLong}
+	case lexer.FLOAT:
+		val, err := strconv.ParseFloat(p.tok.Value, 64)
+		if err != nil {
+			p.errorAtToken("invalid float literal %q", p.tok.Value)
 			val = 0
 		}
 		p.advance()
-		return &IntegerExpr{Value: val}
+		return &FloatExpr{Value: val}
+	case lexer.IMAG_FLOAT:
+		val, err := strconv.ParseFloat(p.tok.Value, 64)
+		if err != nil {
+			p.errorAtToken("invalid imaginary literal %q", p.tok.Value)
+			val = 0
+		}
+		p.advance()
+		return &ImagExpr{Value: val}
+	case lexer.KW_GENERIC:
+		return p.parseGeneric()
 	case lexer.STRING:
 		val := p.tok.Value
 		p.advance()
 		return &StringExpr{Value: val}
+	case lexer.WSTRING:
+		val := p.tok.Value
+		p.advance()
+		return &WideStringExpr{Value: val, CharSize: 2}
+	case lexer.U32STRING:
+		val := p.tok.Value
+		p.advance()
+		return &WideStringExpr{Value: val, CharSize: 4}
 	case lexer.CHAR:
-		val := int64(p.tok.Value[0])
+		var val int64
 		if len(p.tok.Value) > 0 {
-			val = int64(p.tok.Value[0])
+			r, _ := utf8.DecodeRuneInString(p.tok.Value)
+			val = int64(r)
 		}
 		p.advance()
 		return &IntegerExpr{Value: val}
@@ -1402,16 +2417,26 @@ func (p *Parser) parsePrimaryExpr() Expr {
 		p.advance()
 		return &IdentExpr{Name: name}
 	case lexer.LPAREN:
-		// Check for cast expression: (type)expr
-		// We need to peek at the token AFTER '(' to see if it's a type keyword.
-		// p.tok is LPAREN here, so we use peekToken() to look ahead.
+		// Check for GNU statement expression ({ ... }) or cast expression (type)expr
 		next := p.peekToken()
+		if next.Type == lexer.LBRACE {
+			p.advance() // consume (
+			body := p.parseCompoundStmt()
+			p.expect(lexer.RPAREN)
+			return &StmtExpr{Body: body}
+		}
 		if isCastStart(next.Type) || (next.Type == lexer.IDENTIFIER && p.types != nil && isTypedef(p, next.Value)) {
 			// Consume '(' and parse the type specifier
 			p.advance() // consume (
 			ts := p.parseTypeSpec()
+			if p.tok.Type == lexer.OP_STAR || p.tok.Type == lexer.LPAREN {
+				_, ts = p.parseDeclarator(ts)
+			}
 			if p.tok.Type == lexer.RPAREN {
 				p.advance() // consume )
+				if p.tok.Type == lexer.LBRACE {
+					return &CastExpr{Type: ts, Operand: p.parseInitOrExpr()}
+				}
 				operand := p.parseUnaryExpr()
 				return &CastExpr{Type: ts, Operand: operand}
 			}
@@ -1427,6 +2452,30 @@ func (p *Parser) parsePrimaryExpr() Expr {
 		p.advance()
 		return &IntegerExpr{Value: 0}
 	}
+}
+
+func (p *Parser) parseGeneric() Expr {
+	p.advance()
+	p.expect(lexer.LPAREN)
+	g := &GenericExpr{Ctrl: p.parseAssignmentExpr()}
+	for p.match(lexer.COMMA) {
+		if p.tok.Type == lexer.KW_DEFAULT {
+			p.advance()
+			p.expect(lexer.COLON)
+			g.Default = p.parseAssignmentExpr()
+			continue
+		}
+		if p.isTypeKeyword() {
+			ts := p.parseTypeSpec()
+			p.expect(lexer.COLON)
+			ex := p.parseAssignmentExpr()
+			g.Assocs = append(g.Assocs, GenericAssoc{Type: ts, Expr: ex})
+			continue
+		}
+		p.parseAssignmentExpr()
+	}
+	p.expect(lexer.RPAREN)
+	return g
 }
 
 // parseExprList parses a comma-separated list of expressions.

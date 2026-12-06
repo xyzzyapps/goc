@@ -526,3 +526,104 @@ func TestTokenSequence(t *testing.T) {
 		t.Errorf("expected INTEGER(42), got %s(%q)", TokenTypeName(tok4.Type), tok4.Value)
 	}
 }
+
+
+func TestUnterminatedBlockComment(t *testing.T) {
+	l := New("/* unterminated comment")
+	tok := l.Next()
+	if tok.Type != EOF {
+		t.Errorf("expected EOF after unterminated comment, got %s", TokenTypeName(tok.Type))
+	}
+	if len(l.Errors()) == 0 {
+		t.Error("expected error for unterminated block comment")
+	}
+}
+
+func TestHexFloatWithSuffix(t *testing.T) {
+	l := New("0x1.5p+2f 0x1p4L")
+	t1 := l.Next()
+	if t1.Type != FLOAT || t1.Value != "0x1.5p+2" {
+		t.Errorf("got %s(%q), want FLOAT(0x1.5p+2)", TokenTypeName(t1.Type), t1.Value)
+	}
+	t2 := l.Next()
+	if t2.Type != FLOAT || t2.Value != "0x1p4" {
+		t.Errorf("got %s(%q), want FLOAT(0x1p4)", TokenTypeName(t2.Type), t2.Value)
+	}
+}
+
+func TestCharAndOctalEscapes(t *testing.T) {
+	l := New(`'\x41' '\n' '\0' "\101\102\a\b\f\v"`)
+	c1 := l.Next()
+	if c1.Type != CHAR || c1.Value != "A" {
+		t.Errorf("expected CHAR('A'), got %s(%q) errs=%v", TokenTypeName(c1.Type), c1.Value, l.Errors())
+	}
+	c2 := l.Next()
+	if c2.Type != CHAR || c2.Value != "\n" {
+		t.Errorf("expected CHAR('\\n'), got %s(%q)", TokenTypeName(c2.Type), c2.Value)
+	}
+	c3 := l.Next()
+	if c3.Type != CHAR || len(c3.Value) != 1 || c3.Value[0] != 0 {
+		t.Errorf("expected CHAR(0), got %s(%q)", TokenTypeName(c3.Type), c3.Value)
+	}
+	s := l.Next()
+	if s.Type != STRING || s.Value != "AB\a\b\f\v" {
+		t.Errorf("expected AB\\a\\b\\f\\v, got %q", s.Value)
+	}
+	if len(l.Errors()) != 0 {
+		t.Errorf("unexpected errors: %v", l.Errors())
+	}
+}
+
+func TestPeekTokenNoErrorLeak(t *testing.T) {
+	l := New("@")
+	_ = l.PeekToken()
+	if len(l.Errors()) != 0 {
+		t.Errorf("PeekToken leaked errors: %v", l.Errors())
+	}
+	_ = l.Next()
+	if len(l.Errors()) != 1 {
+		t.Errorf("expected 1 error after Next(), got %d", len(l.Errors()))
+	}
+}
+
+func TestNewKeywordTokenNames(t *testing.T) {
+	for _, tt := range []TokenType{
+		KW_FLOAT, KW_DOUBLE, KW_ATTRIBUTE, KW_ASM, KW_EXTENSION, KW_REGISTER,
+		KW_ATOMIC, KW_COMPLEX, KW_INT128, KW_UINT128, KW_REAL, KW_IMAG,
+		WSTRING, U32STRING, IMAG_FLOAT,
+	} {
+		name := TokenTypeName(tt)
+		if name[:6] == "TOKEN(" {
+			t.Errorf("missing TokenTypeName for %v -> %s", tt, name)
+		}
+	}
+}
+
+func TestWideStringsImagAndInt128Tokens(t *testing.T) {
+	l := New(`L"hi" "!" ; U"ok" ; u8"utf8" ; 2.5i __int128 __uint128_t __real__ __imag__`)
+	want := []struct {
+		tt  TokenType
+		val string
+	}{
+		{WSTRING, "hi!"},
+		{SEMICOLON, ";"},
+		{U32STRING, "ok"},
+		{SEMICOLON, ";"},
+		{STRING, "utf8"},
+		{SEMICOLON, ";"},
+		{IMAG_FLOAT, "2.5"},
+		{KW_INT128, "__int128"},
+		{KW_UINT128, "__uint128_t"},
+		{KW_REAL, "__real__"},
+		{KW_IMAG, "__imag__"},
+	}
+	for i, w := range want {
+		tok := l.Next()
+		if tok.Type != w.tt || tok.Value != w.val {
+			t.Fatalf("tok[%d]: got %s(%q), want %s(%q)", i, TokenTypeName(tok.Type), tok.Value, TokenTypeName(w.tt), w.val)
+		}
+	}
+	if len(l.Errors()) != 0 {
+		t.Fatalf("unexpected lexer errors: %v", l.Errors())
+	}
+}

@@ -17,7 +17,11 @@ const (
 	ERROR
 	IDENTIFIER
 	INTEGER
+	FLOAT
+	IMAG_FLOAT
 	STRING
+	WSTRING   // L"..." or u"..." (UTF-16)
+	U32STRING // U"..." (UTF-32)
 	CHAR
 
 	// Keywords
@@ -68,6 +72,16 @@ const (
 	KW_EXTENSION
 	KW_ATTRIBUTE
 	KW_ASM
+	KW_FLOAT
+	KW_DOUBLE
+	KW_REGISTER
+	KW_THREAD_LOCAL
+	KW_ATOMIC
+	KW_COMPLEX
+	KW_INT128
+	KW_UINT128
+	KW_REAL
+	KW_IMAG
 
 	// Operators
 	OP_PLUS
@@ -121,10 +135,11 @@ const (
 
 // Token represents a single lexical token.
 type Token struct {
-	Type  TokenType
-	Value string
-	Line  int
-	Col   int
+	Type   TokenType
+	Value  string
+	Suffix string
+	Line   int
+	Col    int
 }
 
 func (t Token) String() string {
@@ -169,11 +184,15 @@ var keywords = map[string]TokenType{
 	"inline":   KW_INLINE,
 	"nullptr":  KW_NULLPTR,
 	"typeof":   KW_TYPEOF,
+	"__typeof": KW_TYPEOF,
+	"__typeof__": KW_TYPEOF,
 	"typeof_unqual": KW_TYPEOF_UNQUAL,
 	"_Static_assert": KW_STATIC_ASSERT,
 	"static_assert":  KW_STATIC_ASSERT,
 	"_Alignof": KW_ALIGNOF,
 	"alignof":  KW_ALIGNOF,
+	"__alignof": KW_ALIGNOF,
+	"__alignof__": KW_ALIGNOF,
 	"_Alignas": KW_ALIGNAS,
 	"alignas":  KW_ALIGNAS,
 	"_Noreturn": KW_NORETURN,
@@ -184,13 +203,29 @@ var keywords = map[string]TokenType{
 	"__attribute__": KW_ATTRIBUTE,
 	"asm":           KW_ASM,
 	"__asm__":       KW_ASM,
+	"float":         KW_FLOAT,
+	"double":        KW_DOUBLE,
+	"register":      KW_REGISTER,
+	"_Thread_local": KW_THREAD_LOCAL,
+	"thread_local":  KW_THREAD_LOCAL,
+	"__thread":      KW_THREAD_LOCAL,
+	"_Atomic":       KW_ATOMIC,
+	"_Complex":      KW_COMPLEX,
+	"__complex__":   KW_COMPLEX,
+	"_Imaginary":    KW_COMPLEX,
+	"__int128":      KW_INT128,
+	"__int128_t":    KW_INT128,
+	"__uint128_t":   KW_UINT128,
+	"__real__":      KW_REAL,
+	"__imag__":      KW_IMAG,
 }
 
 // TokenTypeName returns the name of a token type for error messages.
 func TokenTypeName(tt TokenType) string {
 	names := map[TokenType]string{
 		EOF: "EOF", ERROR: "ERROR",
-		IDENTIFIER: "IDENTIFIER", INTEGER: "INTEGER", STRING: "STRING", CHAR: "CHAR",
+		IDENTIFIER: "IDENTIFIER", INTEGER: "INTEGER", FLOAT: "FLOAT", IMAG_FLOAT: "IMAG_FLOAT",
+		STRING: "STRING", WSTRING: "WSTRING", U32STRING: "U32STRING", CHAR: "CHAR",
 		KW_INT: "KW_INT", KW_VOID: "KW_VOID",
 		KW_IF: "KW_IF", KW_ELSE: "KW_ELSE",
 		KW_WHILE: "KW_WHILE", KW_FOR: "KW_FOR",
@@ -209,6 +244,10 @@ func TokenTypeName(tt TokenType) string {
 		KW_NULLPTR: "KW_NULLPTR", KW_TYPEOF: "KW_TYPEOF", KW_TYPEOF_UNQUAL: "KW_TYPEOF_UNQUAL",
 		KW_STATIC_ASSERT: "KW_STATIC_ASSERT", KW_ALIGNOF: "KW_ALIGNOF", KW_ALIGNAS: "KW_ALIGNAS",
 		KW_NORETURN: "KW_NORETURN", KW_CONSTEXPR: "KW_CONSTEXPR", KW_GENERIC: "KW_GENERIC", KW_BITINT: "KW_BITINT",
+		KW_EXTENSION: "KW_EXTENSION", KW_ATTRIBUTE: "KW_ATTRIBUTE", KW_ASM: "KW_ASM",
+		KW_FLOAT: "KW_FLOAT", KW_DOUBLE: "KW_DOUBLE", KW_REGISTER: "KW_REGISTER",
+		KW_THREAD_LOCAL: "KW_THREAD_LOCAL", KW_ATOMIC: "KW_ATOMIC", KW_COMPLEX: "KW_COMPLEX",
+		KW_INT128: "KW_INT128", KW_UINT128: "KW_UINT128", KW_REAL: "KW_REAL", KW_IMAG: "KW_IMAG",
 		OP_PLUS: "+", OP_MINUS: "-", OP_STAR: "*", OP_SLASH: "/", OP_PERCENT: "%",
 		OP_EQ: "==", OP_NE: "!=", OP_LT: "<", OP_GT: ">", OP_LE: "<=", OP_GE: ">=",
 		OP_ASSIGN: "=", OP_AND: "&", OP_OR: "|", OP_XOR: "^", OP_TILDE: "~", OP_NOT: "!",
@@ -258,25 +297,45 @@ func (l *Lexer) Next() Token {
 
 	ch := l.peek()
 	if ch == '"' {
-		return l.lexString()
+		return l.lexStringKind(STRING)
 	}
 	if ch == '\'' {
+		return l.lexChar()
+	}
+	// Wide / UTF string & char literal prefixes: u8"...", L"...", u"...", U"...", L'...', u'...', U'...'
+	if ch == 'u' && l.pos+2 < len(l.src) && l.src[l.pos+1] == '8' && (l.src[l.pos+2] == '"' || l.src[l.pos+2] == '\'') {
+		l.advance()
+		l.advance()
+		if l.peek() == '"' {
+			return l.lexStringKind(STRING)
+		}
+		return l.lexChar()
+	}
+	if (ch == 'L' || ch == 'u' || ch == 'U') && l.pos+1 < len(l.src) && (l.src[l.pos+1] == '"' || l.src[l.pos+1] == '\'') {
+		prefix := l.advance()
+		if l.peek() == '"' {
+			if prefix == 'U' {
+				return l.lexStringKind(U32STRING)
+			}
+			return l.lexStringKind(WSTRING)
+		}
 		return l.lexChar()
 	}
 	if unicode.IsLetter(ch) || ch == '_' {
 		return l.lexIdentifier()
 	}
-	if unicode.IsDigit(ch) {
-		return l.lexInteger()
+	if unicode.IsDigit(ch) || (ch == '.' && l.pos+1 < len(l.src) && unicode.IsDigit(l.src[l.pos+1])) {
+		return l.lexNumber()
 	}
 	return l.lexOperatorOrPunct()
 }
 
 // PeekToken returns the next token without consuming it.
 func (l *Lexer) PeekToken() Token {
-	pos, line, col := l.pos, l.line, l.col
+	pos, line, col, errLen := l.pos, l.line, l.col, len(l.errors)
 	tok := l.Next()
 	l.pos, l.line, l.col = pos, line, col
+	l.errors = l.errors[:errLen]
 	return tok
 }
 
@@ -321,6 +380,12 @@ func (l *Lexer) skipWhitespaceAndComments() {
 			l.advance()
 			continue
 		}
+		if ch == '#' {
+			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
+				l.advance()
+			}
+			continue
+		}
 		// Single-line comment
 		if ch == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/' {
 			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
@@ -330,15 +395,21 @@ func (l *Lexer) skipWhitespaceAndComments() {
 		}
 		// Multi-line comment
 		if ch == '/' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '*' {
+			startLine, startCol := l.line, l.col
 			l.advance() // skip /
 			l.advance() // skip *
-			for l.pos+1 < len(l.src) {
-				if l.src[l.pos] == '*' && l.src[l.pos+1] == '/' {
+			closed := false
+			for l.pos < len(l.src) {
+				if l.src[l.pos] == '*' && l.pos+1 < len(l.src) && l.src[l.pos+1] == '/' {
 					l.advance() // skip *
 					l.advance() // skip /
+					closed = true
 					break
 				}
 				l.advance()
+			}
+			if !closed {
+				l.errors = append(l.errors, fmt.Sprintf("%d:%d: unterminated block comment", startLine, startCol))
 			}
 			continue
 		}
@@ -363,53 +434,139 @@ func (l *Lexer) lexIdentifier() Token {
 	return l.makeToken(IDENTIFIER, word)
 }
 
-func (l *Lexer) lexInteger() Token {
+func (l *Lexer) lexNumber() Token {
 	start := l.pos
-	for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
+	isFloat := false
+	if l.peek() == '.' {
+		isFloat = true
 		l.advance()
-	}
-	// Hex support: 0x...
-	if l.pos-start == 1 && l.src[start] == '0' && l.pos < len(l.src) &&
-		(l.peek() == 'x' || l.peek() == 'X') {
-		l.advance() // skip x
-		for l.pos < len(l.src) {
-			ch := l.peek()
-			if unicode.IsDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+		for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
+			l.advance()
+		}
+	} else {
+		for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
+			l.advance()
+		}
+		if l.pos-start == 1 && l.src[start] == '0' && l.pos < len(l.src) &&
+			(l.peek() == 'x' || l.peek() == 'X') {
+			l.advance()
+			hexDigits := 0
+			for l.pos < len(l.src) {
+				ch := l.peek()
+				if unicode.IsDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+					l.advance()
+					hexDigits++
+				} else {
+					break
+				}
+			}
+			if l.peek() == '.' || l.peek() == 'p' || l.peek() == 'P' {
+				isFloat = true
+				if l.peek() == '.' {
+					l.advance()
+					for l.pos < len(l.src) {
+						ch := l.peek()
+						if unicode.IsDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+							l.advance()
+						} else {
+							break
+						}
+					}
+				}
+				if l.peek() == 'p' || l.peek() == 'P' {
+					l.advance()
+					if l.peek() == '+' || l.peek() == '-' {
+						l.advance()
+					}
+					for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
+						l.advance()
+					}
+				}
+			}
+			if isFloat {
+				end := l.pos
+				l.consumeFloatSuffix()
+				return l.makeToken(FLOAT, string(l.src[start:end]))
+			}
+		}
+		if l.pos-start == 1 && l.src[start] == '0' && l.pos < len(l.src) &&
+			(l.peek() == 'b' || l.peek() == 'B') && !isFloat {
+			l.advance()
+			for l.pos < len(l.src) {
+				ch := l.peek()
+				if ch == '0' || ch == '1' {
+					l.advance()
+				} else {
+					break
+				}
+			}
+		}
+		if l.peek() == '.' {
+			isFloat = true
+			l.advance()
+			for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
 				l.advance()
-			} else {
-				break
 			}
 		}
 	}
-	// Binary support: 0b...
-	if l.pos-start == 1 && l.src[start] == '0' && l.pos < len(l.src) &&
-		(l.peek() == 'b' || l.peek() == 'B') {
-		l.advance() // skip b
-		for l.pos < len(l.src) {
-			ch := l.peek()
-			if ch == '0' || ch == '1' {
-				l.advance()
-			} else {
-				break
-			}
+	if l.peek() == 'e' || l.peek() == 'E' {
+		isFloat = true
+		l.advance()
+		if l.peek() == '+' || l.peek() == '-' {
+			l.advance()
+		}
+		for l.pos < len(l.src) && unicode.IsDigit(l.peek()) {
+			l.advance()
 		}
 	}
-	// Integer suffixes: U, L, LL, UL, ULL, LU, etc. (case-insensitive)
-	// Consume them so they don't break the parser, but exclude from the
-	// token value so strconv.ParseInt still works.
+	if isFloat {
+		end := l.pos
+		isImag := l.consumeFloatSuffix()
+		if isImag {
+			return l.makeToken(IMAG_FLOAT, string(l.src[start:end]))
+		}
+		return l.makeToken(FLOAT, string(l.src[start:end]))
+	}
 	digitsEnd := l.pos
+	isImag := false
 	for l.pos < len(l.src) {
 		ch := l.peek()
 		if ch == 'u' || ch == 'U' || ch == 'l' || ch == 'L' {
+			l.advance()
+		} else if ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J' {
+			isImag = true
 			l.advance()
 		} else {
 			break
 		}
 	}
-	return l.makeToken(INTEGER, string(l.src[start:digitsEnd]))
+	if isImag {
+		return l.makeToken(IMAG_FLOAT, string(l.src[start:digitsEnd]))
+	}
+	tok := l.makeToken(INTEGER, string(l.src[start:digitsEnd]))
+	if l.pos > digitsEnd {
+		tok.Suffix = string(l.src[digitsEnd:l.pos])
+	}
+	return tok
 }
 
-func (l *Lexer) lexString() Token {
+func (l *Lexer) consumeFloatSuffix() bool {
+	isImag := false
+	for l.pos < len(l.src) {
+		ch := l.peek()
+		if ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L' {
+			l.advance()
+		} else if ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J' {
+			isImag = true
+			l.advance()
+		} else {
+			break
+		}
+	}
+	return isImag
+}
+
+func (l *Lexer) lexStringKind(kind TokenType) Token {
 	l.advance() // skip opening "
 	var result []rune
 	for l.pos < len(l.src) {
@@ -417,7 +574,6 @@ func (l *Lexer) lexString() Token {
 		if ch == '"' {
 			l.advance()
 			// String literal concatenation: skip whitespace and check for adjacent "string"
-			// Save position for potential backtracking
 			savedPos, savedLine, savedCol := l.pos, l.line, l.col
 			for l.pos < len(l.src) {
 				ws := l.peek()
@@ -427,38 +583,30 @@ func (l *Lexer) lexString() Token {
 					break
 				}
 			}
+			// Also allow adjacent prefixed string (e.g. L"a" L"b" or u8"a" "b")
+			if l.pos+2 < len(l.src) && l.src[l.pos] == 'u' && l.src[l.pos+1] == '8' && l.src[l.pos+2] == '"' {
+				l.advance()
+				l.advance()
+			} else if l.pos+1 < len(l.src) && (l.src[l.pos] == 'L' || l.src[l.pos] == 'u' || l.src[l.pos] == 'U') && l.src[l.pos+1] == '"' {
+				p := l.advance()
+				if kind == STRING {
+					if p == 'U' {
+						kind = U32STRING
+					} else {
+						kind = WSTRING
+					}
+				}
+			}
 			if l.pos < len(l.src) && l.peek() == '"' {
 				l.advance() // skip opening " of next string
-				continue   // continue reading into result
+				continue    // continue reading into result
 			}
 			// Not a concatenated string — restore position and return
 			l.pos, l.line, l.col = savedPos, savedLine, savedCol
-			return l.makeToken(STRING, string(result))
+			return l.makeToken(kind, string(result))
 		}
 		if ch == '\\' {
-			l.advance()
-			esc := l.peek()
-			switch esc {
-			case 'n': result = append(result, '\n')
-			case 't': result = append(result, '\t')
-			case 'r': result = append(result, '\r')
-			case '0': result = append(result, '\x00')
-			case '\\': result = append(result, '\\')
-			case '"': result = append(result, '"')
-			case 'x':
-				l.advance()
-				hex := []rune{l.peek()}
-				l.advance()
-				hex = append(hex, l.peek())
-				l.advance()
-				var val int64
-				fmt.Sscanf(string(hex), "%x", &val)
-				result = append(result, rune(val))
-				continue
-			default:
-				result = append(result, esc)
-			}
-			l.advance()
+			result = append(result, l.lexEscape())
 			continue
 		}
 		if ch == '\n' {
@@ -472,30 +620,87 @@ func (l *Lexer) lexString() Token {
 	return l.makeToken(ERROR, string(result))
 }
 
+func isHexDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+func hexVal(r rune) rune {
+	switch {
+	case r >= '0' && r <= '9':
+		return r - '0'
+	case r >= 'a' && r <= 'f':
+		return r - 'a' + 10
+	case r >= 'A' && r <= 'F':
+		return r - 'A' + 10
+	}
+	return 0
+}
+
+// lexEscape parses a C escape sequence starting at '\'.
+func (l *Lexer) lexEscape() rune {
+	l.advance() // skip '\'
+	if l.pos >= len(l.src) {
+		return '\\'
+	}
+	esc := l.advance()
+	switch esc {
+	case 'a':
+		return '\a'
+	case 'b':
+		return '\b'
+	case 'f':
+		return '\f'
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	case 't':
+		return '\t'
+	case 'v':
+		return '\v'
+	case '\\':
+		return '\\'
+	case '\'':
+		return '\''
+	case '"':
+		return '"'
+	case '?':
+		return '?'
+	case 'x':
+		var val rune
+		digits := 0
+		for l.pos < len(l.src) && isHexDigit(l.peek()) && digits < 2 {
+			val = val*16 + hexVal(l.advance())
+			digits++
+		}
+		return val
+	default:
+		if esc >= '0' && esc <= '7' {
+			val := esc - '0'
+			for i := 0; i < 2 && l.pos < len(l.src); i++ {
+				nxt := l.peek()
+				if nxt >= '0' && nxt <= '7' {
+					val = val*8 + (l.advance() - '0')
+				} else {
+					break
+				}
+			}
+			return val & 0xFF
+		}
+		return esc
+	}
+}
+
 func (l *Lexer) lexChar() Token {
 	l.advance() // skip opening '
+	if l.pos >= len(l.src) {
+		l.addError("unterminated char literal")
+		return l.makeToken(ERROR, "")
+	}
 	ch := l.peek()
 	var val rune
 	if ch == '\\' {
-		l.advance()
-		esc := l.peek()
-		switch esc {
-		case 'n': val = '\n'
-		case 't': val = '\t'
-		case 'r': val = '\r'
-		case '0': val = 0
-		case '\\': val = '\\'
-		case '\'': val = '\''
-		case 'x':
-			l.advance()
-			h1 := l.peek(); l.advance()
-			h2 := l.peek(); l.advance()
-			var v int64
-			fmt.Sscanf(string([]rune{h1, h2}), "%x", &v)
-			val = rune(v)
-		default: val = esc
-		}
-		l.advance()
+		val = l.lexEscape()
 	} else {
 		val = ch
 		l.advance()

@@ -27,6 +27,8 @@ extern int sprintf(char *dest, const char *format, ...);
 extern int snprintf(char *dest, unsigned long n, const char *format, ...);
 extern int fprintf(FILE *stream, const char *format, ...);
 extern int sscanf(const char *s, const char *format, ...);
+extern int fscanf(FILE *stream, const char *format, ...);
+extern int scanf(const char *format, ...);
 
 extern FILE *fopen(const char *path, const char *mode);
 extern int fclose(FILE *stream);
@@ -34,6 +36,8 @@ extern unsigned long fread(void *ptr, unsigned long size, unsigned long nmemb, F
 extern unsigned long fwrite(const void *ptr, unsigned long size, unsigned long nmemb, FILE *stream);
 extern int fgetc(FILE *stream);
 extern int fputc(int c, FILE *stream);
+extern int getc(FILE *stream);
+extern int putc(int c, FILE *stream);
 extern char *fgets(char *s, int n, FILE *stream);
 extern int fputs(const char *s, FILE *stream);
 extern int ungetc(int c, FILE *stream);

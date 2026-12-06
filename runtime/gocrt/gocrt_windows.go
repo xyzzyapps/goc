@@ -4,46 +4,56 @@ package gocrt
 
 import (
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
-var mmapAllocs = make(map[int64]*mmapAlloc)
+var (
+	mmapMu     sync.Mutex
+	mmapAllocs = make(map[int64]*mmapAlloc)
+)
 
 type mmapAlloc struct {
 	buf []byte
 	pin *runtime.Pinner
 }
 
-// Mmap allocates virtual memory (Windows: VirtualAlloc).
+// Mmap allocates virtual memory (Windows: anonymous pinned buffer).
 // Returns the mapped address or -1 on error.
 // C name: mmap
 func Mmap(addr, length, prot, flags, fd, offset int64) int64 {
-	// On Windows, use VirtualAlloc for anonymous mappings
-	// Ignore fd/offset for now - real mmap semantics differ on Windows
 	_ = addr
 	_ = prot
 	_ = flags
 	_ = fd
 	_ = offset
+	if length <= 0 {
+		return -1
+	}
 	buf := make([]byte, length)
 	p := &runtime.Pinner{}
-	if len(buf) > 0 {
-		p.Pin(&buf[0])
-	}
+	p.Pin(&buf[0])
 	ptr := int64(uintptr(unsafe.Pointer(&buf[0])))
+	mmapMu.Lock()
 	mmapAllocs[ptr] = &mmapAlloc{buf: buf, pin: p}
+	mmapMu.Unlock()
 	return ptr
 }
 
 // Munmap unmaps previously mapped memory.
 // C name: munmap
 func Munmap(addr, length int64) int64 {
-	if a, ok := mmapAllocs[addr]; ok {
-		a.pin.Unpin()
+	_ = length
+	mmapMu.Lock()
+	a, ok := mmapAllocs[addr]
+	if ok {
 		delete(mmapAllocs, addr)
+	}
+	mmapMu.Unlock()
+	if ok {
+		a.pin.Unpin()
 		return 0
 	}
-	_ = length
 	return -1
 }
 

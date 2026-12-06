@@ -12,6 +12,7 @@
   header h1 span { color: #89b4fa; }
   header .subtitle { font-size: 12px; color: #6c7086; }
   .toolbar { display: flex; gap: 8px; align-items: center; }
+  .toolbar select { background: #313244; color: #cdd6f4; border: 1px solid #45475a; padding: 7px 10px; border-radius: 6px; font-size: 13px; }
   .toolbar button { background: #89b4fa; color: #1e1e2e; border: none; padding: 8px 20px; border-radius: 6px; font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s; }
   .toolbar button:hover { background: #b4d0fb; }
   .toolbar button:active { background: #74a7f2; }
@@ -43,9 +44,13 @@
 <header>
   <div>
     <h1><span>gocc</span> Playground</h1>
-    <div class="subtitle">C to Go Plan 9 Assembly · <span id="lines-label">0 lines</span></div>
+    <div class="subtitle">C to Go Plan 9 / Native x86-64 Assembly · <span id="lines-label">0 lines</span></div>
   </div>
   <div class="toolbar">
+    <select id="target" onchange="compile()">
+      <option value="go">Go Plan 9 (--go)</option>
+      <option value="native">Native x86-64</option>
+    </select>
     <span class="status" id="status">Ready</span>
     <button id="compile-btn" onclick="compile()">▶ Compile</button>
   </div>
@@ -92,10 +97,11 @@ async function compile() {
   errorLine.className = 'error-line';
   
   try {
+    const target = document.getElementById('target').value;
     const resp = await fetch('/compile', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: source.value })
+      body: JSON.stringify({ source: source.value, target })
     });
     
     const result = await resp.json();

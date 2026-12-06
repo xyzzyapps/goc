@@ -221,3 +221,71 @@ int outer;
 		t.Fatalf("got %q", out)
 	}
 }
+
+
+func TestMultilineCommentsAndDefineComments(t *testing.T) {
+	src := "/* line 1\n   line 2\n*/\n#define VAL 42 // trailing comment\nint x = VAL + 1;\nint ln = __LINE__;\n"
+	out := preprocess(t, src)
+	if !strings.Contains(out, "int x = 42 + 1;") {
+		t.Fatalf("define comment broke expansion: %q", out)
+	}
+	if !strings.Contains(out, "int ln = 6;") {
+		t.Fatalf("multiline comment shifted __LINE__: %q", out)
+	}
+}
+
+func TestMultilineMacroInvocation(t *testing.T) {
+	src := "#define ADD(a, b) ((a) + (b))\nint r = ADD(\n    10,\n    32\n);\n"
+	out := preprocess(t, src)
+	if !strings.Contains(out, "((10) + (32))") {
+		t.Fatalf("multiline macro call failed: %q", out)
+	}
+}
+
+func TestIfTernaryAndCharConst(t *testing.T) {
+	src := "#if ('A' == 65 ? 1 : 0)\nint ok;\n#endif\n#if (0 ? 1 : 0)\nint bad;\n#endif\n"
+	out := preprocess(t, src)
+	if !strings.Contains(out, "int ok;") || strings.Contains(out, "int bad;") {
+		t.Fatalf("ternary/char #if failed: %q", out)
+	}
+}
+
+func TestVAOpt(t *testing.T) {
+	src := "#define LOG(fmt, ...) printf(fmt __VA_OPT__(,) __VA_ARGS__)\nLOG(\"hi\");\nLOG(\"%d\", 5);\n"
+	out := preprocess(t, src)
+	if !strings.Contains(out, `printf("hi"  )`) && !strings.Contains(out, `printf("hi" )`) {
+		t.Fatalf("empty VA_OPT failed: %q", out)
+	}
+	if !strings.Contains(out, `printf("%d" , 5)`) {
+		t.Fatalf("non-empty VA_OPT failed: %q", out)
+	}
+}
+
+func TestProcessStringUnterminatedIf(t *testing.T) {
+	p := New()
+	if _, err := p.ProcessString("#if 1\nint x;\n", "test.c"); err == nil {
+		t.Fatal("expected error for unterminated #if in ProcessString")
+	}
+}
+
+func TestRestrictIncludesBlocksTraversal(t *testing.T) {
+	p := New()
+	p.RestrictIncludes = true
+	p.AddIncludeDir(t.TempDir())
+	if _, err := p.ProcessString(`#include "../../go.mod"`+"\n", "sandbox.c"); err == nil {
+		t.Fatal("expected RestrictIncludes to reject path traversal")
+	}
+}
+
+func TestBaseFileFileNameAndHasBuiltin(t *testing.T) {
+	p := New()
+	src := "const char *a = __FILE_NAME__;\nconst char *b = __BASE_FILE__;\n" +
+		"#if __has_builtin(__builtin_popcount) && __has_builtin(__atomic_compare_exchange_n)\nint ok = 1;\n#endif\n"
+	out, err := p.ProcessString(src, "dir/sub/main.c")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(out, `"main.c"`) || !strings.Contains(out, `"dir/sub/main.c"`) || !strings.Contains(out, "int ok = 1;") {
+		t.Fatalf("unexpected preprocessor output:\n%s", out)
+	}
+}

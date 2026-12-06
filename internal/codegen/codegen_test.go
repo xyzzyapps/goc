@@ -324,9 +324,9 @@ func TestComparisonOps(t *testing.T) {
 
 func TestLogicalOps(t *testing.T) {
 	src := `int f(int a, int b) { return a && b; }`
-	expectAsm(t, src, "ANDQ CX, AX")
+	expectAsm(t, src, "land_false")
 	src2 := `int f(int a, int b) { return a || b; }`
-	expectAsm(t, src2, "ORQ CX, AX")
+	expectAsm(t, src2, "lor_true")
 }
 
 func TestBitwiseOps(t *testing.T) {
@@ -369,7 +369,7 @@ func TestUnaryAddressOf(t *testing.T) {
 
 func TestUnaryDeref(t *testing.T) {
 	src := `int f(int *p) { return *p; }`
-	expectAsm(t, src, "MOVQ (AX), AX")
+	expectAsm(t, src, "MOVLQSX (AX), AX")
 }
 
 func TestSizeofCodegen(t *testing.T) {
@@ -489,9 +489,8 @@ func TestStructArrowAccessCodegen(t *testing.T) {
 		int f(struct point *p) { return p->y; }
 	`
 	out := generate(t, src)
-	// Should dereference then add offset
-	if !strings.Contains(out, "MOVQ (AX), AX") {
-		t.Errorf("expected dereference for ->: %s", out)
+	if !strings.Contains(out, "ADDQ $4, AX") || !strings.Contains(out, "MOVLQSX (AX), AX") {
+		t.Errorf("expected offset add and field load for ->:\n%s", out)
 	}
 }
 

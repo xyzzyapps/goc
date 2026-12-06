@@ -1,10 +1,14 @@
 package gocrt
 
 import (
+	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -32,6 +36,7 @@ var (
 	tmBuf     [64]byte
 	ascBuf    [32]byte
 	errBuf    [64]byte
+	getenvMu  sync.Mutex
 	getenvPin map[string]int64
 )
 
@@ -373,30 +378,135 @@ func Rename(oldp, newp int64) int64 {
 	return 0
 }
 
+type scanSrc interface {
+	peek() (byte, bool)
+	next() (byte, bool)
+	unread(b byte)
+	pos() int
+}
+
+type strScanSrc struct {
+	s string
+	i int
+}
+
+func (r *strScanSrc) peek() (byte, bool) {
+	if r.i >= len(r.s) {
+		return 0, false
+	}
+	return r.s[r.i], true
+}
+func (r *strScanSrc) next() (byte, bool) {
+	if r.i >= len(r.s) {
+		return 0, false
+	}
+	b := r.s[r.i]
+	r.i++
+	return b, true
+}
+func (r *strScanSrc) unread(b byte) {
+	if r.i > 0 {
+		r.i--
+	}
+}
+func (r *strScanSrc) pos() int { return r.i }
+
+type fileScanSrc struct {
+	fp   int64
+	read int
+	buf  []byte
+}
+
+func (r *fileScanSrc) peek() (byte, bool) {
+	if len(r.buf) > 0 {
+		return r.buf[len(r.buf)-1], true
+	}
+	ch := Fgetc(r.fp)
+	if ch < 0 {
+		return 0, false
+	}
+	r.buf = append(r.buf, byte(ch))
+	return byte(ch), true
+}
+func (r *fileScanSrc) next() (byte, bool) {
+	if len(r.buf) > 0 {
+		b := r.buf[len(r.buf)-1]
+		r.buf = r.buf[:len(r.buf)-1]
+		r.read++
+		return b, true
+	}
+	ch := Fgetc(r.fp)
+	if ch < 0 {
+		return 0, false
+	}
+	r.read++
+	return byte(ch), true
+}
+func (r *fileScanSrc) unread(b byte) {
+	r.buf = append(r.buf, b)
+	if r.read > 0 {
+		r.read--
+	}
+}
+func (r *fileScanSrc) flushBack() {
+	if len(r.buf) > 0 {
+		// Push the last buffered byte back into cFile.ungot (standard 1-char lookahead)
+		Ungetc(int64(r.buf[len(r.buf)-1]), r.fp)
+		r.buf = nil
+	}
+}
+func (r *fileScanSrc) pos() int { return r.read }
+
 // Sscanf scans s according to format, writing through pointer args.
-// Supports %d %i %u %x %ld %lld %s %c %n. Returns assignment count.
+// Supports %d %i %u %o %x %X %f %lf %e %g %ld %lld %hd %hhd %s %c %n, width, and * suppression.
 func Sscanf(s, format int64, args ...int64) int64 {
 	if s == 0 || format == 0 {
 		return 0
 	}
-	src := cString(s)
-	fmtStr := cString(format)
-	si := 0
+	r := &strScanSrc{s: cString(s)}
+	return scanCommon(r, cString(format), args)
+}
+
+// Fscanf scans from a FILE* stream according to format, writing through pointer args.
+func Fscanf(fp, format int64, args ...int64) int64 {
+	if fp == 0 || format == 0 {
+		return -1
+	}
+	r := &fileScanSrc{fp: fp}
+	n := scanCommon(r, cString(format), args)
+	r.flushBack()
+	if n == 0 {
+		if _, ok := r.peek(); !ok {
+			return -1
+		}
+		r.flushBack()
+	}
+	return n
+}
+
+func scanCommon(r scanSrc, fmtStr string, args []int64) int64 {
 	assigned := int64(0)
 	argIdx := 0
 	for fi := 0; fi < len(fmtStr); fi++ {
 		fc := fmtStr[fi]
 		if fc != '%' {
-			if fc == ' ' || fc == '\t' || fc == '\n' {
-				for si < len(src) && isSpaceB(src[si]) {
-					si++
+			if isSpaceB(fc) {
+				for {
+					c, ok := r.peek()
+					if !ok || !isSpaceB(c) {
+						break
+					}
+					r.next()
 				}
 				continue
 			}
-			if si >= len(src) || src[si] != fc {
+			c, ok := r.next()
+			if !ok || c != fc {
+				if ok {
+					r.unread(c)
+				}
 				break
 			}
-			si++
 			continue
 		}
 		fi++
@@ -404,92 +514,284 @@ func Sscanf(s, format int64, args ...int64) int64 {
 			break
 		}
 		if fmtStr[fi] == '%' {
-			if si >= len(src) || src[si] != '%' {
+			c, ok := r.next()
+			if !ok || c != '%' {
+				if ok {
+					r.unread(c)
+				}
 				break
 			}
-			si++
 			continue
 		}
+		suppress := false
+		if fmtStr[fi] == '*' {
+			suppress = true
+			fi++
+		}
+		maxWidth := 0
+		for fi < len(fmtStr) && fmtStr[fi] >= '0' && fmtStr[fi] <= '9' {
+			maxWidth = maxWidth*10 + int(fmtStr[fi]-'0')
+			fi++
+		}
 		lenMod := ""
-		if fmtStr[fi] == 'l' {
-			if fi+1 < len(fmtStr) && fmtStr[fi+1] == 'l' {
-				lenMod = "ll"
-				fi += 2
-			} else {
-				lenMod = "l"
+		if fi < len(fmtStr) {
+			switch fmtStr[fi] {
+			case 'h':
+				if fi+1 < len(fmtStr) && fmtStr[fi+1] == 'h' {
+					lenMod = "hh"
+					fi += 2
+				} else {
+					lenMod = "h"
+					fi++
+				}
+			case 'l':
+				if fi+1 < len(fmtStr) && fmtStr[fi+1] == 'l' {
+					lenMod = "ll"
+					fi += 2
+				} else {
+					lenMod = "l"
+					fi++
+				}
+			case 'L', 'z', 't', 'j':
+				lenMod = string(fmtStr[fi])
 				fi++
 			}
-		} else if fmtStr[fi] == 'z' {
-			lenMod = "z"
-			fi++
 		}
 		if fi >= len(fmtStr) {
 			break
 		}
 		spec := fmtStr[fi]
-		if spec != 'n' {
-			if spec != 'c' && spec != '[' {
-				for si < len(src) && isSpaceB(src[si]) {
-					si++
+		if spec != 'n' && spec != 'c' && spec != '[' {
+			for {
+				c, ok := r.peek()
+				if !ok || !isSpaceB(c) {
+					break
 				}
+				r.next()
 			}
-		}
-		if argIdx >= len(args) && spec != 'n' && spec != '%' {
-			break
 		}
 		dest := int64(0)
-		if spec != '%' {
-			if argIdx < len(args) {
-				dest = args[argIdx]
+		if !suppress && spec != '%' {
+			if argIdx >= len(args) {
+				break
 			}
+			dest = args[argIdx]
 		}
 		switch spec {
-		case 'd', 'i', 'u', 'x', 'X':
+		case 'd', 'i', 'u', 'o', 'x', 'X':
 			base := 10
-			if spec == 'x' || spec == 'X' {
+			switch spec {
+			case 'x', 'X':
 				base = 16
+			case 'o':
+				base = 8
+			case 'i':
+				base = 0
 			}
-			val, n := parseIntPrefix(src[si:], base)
+			tok := readIntToken(r, base, maxWidth)
+			if tok == "" {
+				return assigned
+			}
+			val, n := parseIntPrefix(tok, base)
 			if n == 0 {
 				return assigned
 			}
-			si += n
-			storeInt(dest, val, lenMod)
-			assigned++
-			argIdx++
+			if !suppress {
+				storeInt(dest, val, lenMod)
+				assigned++
+				argIdx++
+			}
+		case 'f', 'F', 'e', 'E', 'g', 'G':
+			tok := readFloatToken(r, maxWidth)
+			if tok == "" {
+				return assigned
+			}
+			fv, err := strconv.ParseFloat(tok, 64)
+			if err != nil {
+				return assigned
+			}
+			if !suppress {
+				if dest != 0 {
+					if lenMod == "l" || lenMod == "ll" || lenMod == "L" {
+						writeI64(dest, int64(math.Float64bits(fv)))
+					} else {
+						putI32(dest, int32(math.Float32bits(float32(fv))))
+					}
+				}
+				assigned++
+				argIdx++
+			}
 		case 's':
-			if dest == 0 {
+			var buf strings.Builder
+			for maxWidth == 0 || buf.Len() < maxWidth {
+				c, ok := r.peek()
+				if !ok || isSpaceB(c) {
+					break
+				}
+				r.next()
+				buf.WriteByte(c)
+			}
+			if buf.Len() == 0 {
 				return assigned
 			}
-			start := si
-			for si < len(src) && !isSpaceB(src[si]) {
-				si++
+			if !suppress {
+				if dest != 0 {
+					chunk := buf.String()
+					copy(rawMemory(dest, int64(len(chunk)+1)), append([]byte(chunk), 0))
+				}
+				assigned++
+				argIdx++
 			}
-			if si == start {
-				return assigned
-			}
-			chunk := src[start:si]
-			copy(rawMemory(dest, int64(len(chunk)+1)), append([]byte(chunk), 0))
-			assigned++
-			argIdx++
 		case 'c':
-			if dest == 0 || si >= len(src) {
+			count := maxWidth
+			if count == 0 {
+				count = 1
+			}
+			var buf []byte
+			for k := 0; k < count; k++ {
+				c, ok := r.next()
+				if !ok {
+					break
+				}
+				buf = append(buf, c)
+			}
+			if len(buf) == 0 {
 				return assigned
 			}
-			rawMemory(dest, 1)[0] = src[si]
-			si++
-			assigned++
-			argIdx++
-		case 'n':
-			if dest != 0 {
-				storeInt(dest, int64(si), lenMod)
+			if !suppress {
+				if dest != 0 {
+					copy(rawMemory(dest, int64(len(buf))), buf)
+				}
+				assigned++
+				argIdx++
 			}
-			argIdx++
+		case 'n':
+			if !suppress {
+				if dest != 0 {
+					storeInt(dest, int64(r.pos()), lenMod)
+				}
+				argIdx++
+			}
 		default:
 			return assigned
 		}
 	}
 	return assigned
+}
+
+func readIntToken(r scanSrc, base, maxWidth int) string {
+	var b strings.Builder
+	lim := func() bool { return maxWidth > 0 && b.Len() >= maxWidth }
+	if !lim() {
+		if c, ok := r.peek(); ok && (c == '+' || c == '-') {
+			r.next()
+			b.WriteByte(c)
+		}
+	}
+	effBase := base
+	if !lim() {
+		if c, ok := r.peek(); ok && c == '0' {
+			r.next()
+			b.WriteByte(c)
+			if !lim() {
+				if c2, ok2 := r.peek(); ok2 && (c2 == 'x' || c2 == 'X') && (base == 0 || base == 16) {
+					r.next()
+					b.WriteByte(c2)
+					effBase = 16
+				} else if base == 0 {
+					effBase = 8
+				}
+			}
+		} else if base == 0 {
+			effBase = 10
+		}
+	}
+	for !lim() {
+		c, ok := r.peek()
+		if !ok {
+			break
+		}
+		d := hexDigit(c)
+		if d < 0 || int(d) >= effBase {
+			break
+		}
+		r.next()
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func readFloatToken(r scanSrc, maxWidth int) string {
+	var b strings.Builder
+	lim := func() bool { return maxWidth > 0 && b.Len() >= maxWidth }
+	if !lim() {
+		if c, ok := r.peek(); ok && (c == '+' || c == '-') {
+			r.next()
+			b.WriteByte(c)
+		}
+	}
+	hasDigits := false
+	for !lim() {
+		c, ok := r.peek()
+		if !ok || c < '0' || c > '9' {
+			break
+		}
+		r.next()
+		b.WriteByte(c)
+		hasDigits = true
+	}
+	if !lim() {
+		if c, ok := r.peek(); ok && c == '.' {
+			r.next()
+			b.WriteByte(c)
+			for !lim() {
+				c2, ok2 := r.peek()
+				if !ok2 || c2 < '0' || c2 > '9' {
+					break
+				}
+				r.next()
+				b.WriteByte(c2)
+				hasDigits = true
+			}
+		}
+	}
+	if !hasDigits {
+		return ""
+	}
+	if !lim() {
+		if c, ok := r.peek(); ok && (c == 'e' || c == 'E') {
+			r.next()
+			b.WriteByte(c)
+			if !lim() {
+				if cs, oks := r.peek(); oks && (cs == '+' || cs == '-') {
+					r.next()
+					b.WriteByte(cs)
+				}
+			}
+			for !lim() {
+				cd, okd := r.peek()
+				if !okd || cd < '0' || cd > '9' {
+					break
+				}
+				r.next()
+				b.WriteByte(cd)
+			}
+		}
+	}
+	return b.String()
+}
+
+func parseFloatPrefix(s string) (float64, int) {
+	r := &strScanSrc{s: s}
+	tok := readFloatToken(r, 0)
+	if tok == "" {
+		return 0, 0
+	}
+	v, err := strconv.ParseFloat(tok, 64)
+	if err != nil {
+		return 0, 0
+	}
+	return v, r.i
 }
 
 func isSpaceB(c byte) bool {
@@ -503,7 +805,18 @@ func parseIntPrefix(s string, base int) (int64, int) {
 		neg = s[i] == '-'
 		i++
 	}
-	if base == 16 && i+1 < len(s) && s[i] == '0' && (s[i+1] == 'x' || s[i+1] == 'X') {
+	if base == 0 {
+		if i < len(s) && s[i] == '0' {
+			if i+1 < len(s) && (s[i+1] == 'x' || s[i+1] == 'X') {
+				base = 16
+				i += 2
+			} else {
+				base = 8
+			}
+		} else {
+			base = 10
+		}
+	} else if base == 16 && i+1 < len(s) && s[i] == '0' && (s[i+1] == 'x' || s[i+1] == 'X') {
 		i += 2
 	}
 	start := i
@@ -530,10 +843,14 @@ func storeInt(dest, val int64, lenMod string) {
 		return
 	}
 	switch lenMod {
-	case "l", "ll", "z":
-		*(*int64)(unsafe.Pointer(uintptr(dest))) = val
+	case "hh":
+		rawMemory(dest, 1)[0] = byte(val)
+	case "h":
+		binary.LittleEndian.PutUint16(rawMemory(dest, 2), uint16(val))
+	case "l", "ll", "z", "t", "j":
+		writeI64(dest, val)
 	default:
-		*(*int32)(unsafe.Pointer(uintptr(dest))) = int32(val)
+		putI32(dest, int32(val))
 	}
 }
 
@@ -755,12 +1072,22 @@ func Getenv(name int64) int64 {
 	if !ok {
 		return 0
 	}
+	getenvMu.Lock()
 	if p, hit := getenvPin[key]; hit {
+		getenvMu.Unlock()
 		return p
 	}
+	getenvMu.Unlock()
 	p := Malloc(int64(len(val) + 1))
 	copy(rawMemory(p, int64(len(val)+1)), append([]byte(val), 0))
+	getenvMu.Lock()
+	if existing, hit := getenvPin[key]; hit {
+		getenvMu.Unlock()
+		Free(p)
+		return existing
+	}
 	getenvPin[key] = p
+	getenvMu.Unlock()
 	return p
 }
 
@@ -811,17 +1138,17 @@ func writeTm(dest int64, t time.Time) {
 }
 
 func putI32(addr int64, v int32) {
-	*(*int32)(unsafe.Pointer(uintptr(addr))) = v
+	binary.LittleEndian.PutUint32(rawMemory(addr, 4), uint32(v))
 }
 
 func getI32(addr int64) int32 {
-	return *(*int32)(unsafe.Pointer(uintptr(addr)))
+	return int32(binary.LittleEndian.Uint32(rawMemory(addr, 4)))
 }
 
 func Localtime(tptr int64) int64 {
 	sec := time.Now().Unix()
 	if tptr != 0 {
-		sec = *(*int64)(unsafe.Pointer(uintptr(tptr)))
+		sec = readI64(tptr)
 	}
 	dest := int64(uintptr(unsafe.Pointer(&tmBuf[0])))
 	writeTm(dest, time.Unix(sec, 0).Local())
@@ -831,7 +1158,7 @@ func Localtime(tptr int64) int64 {
 func Gmtime(tptr int64) int64 {
 	sec := time.Now().Unix()
 	if tptr != 0 {
-		sec = *(*int64)(unsafe.Pointer(uintptr(tptr)))
+		sec = readI64(tptr)
 	}
 	dest := int64(uintptr(unsafe.Pointer(&tmBuf[0])))
 	writeTm(dest, time.Unix(sec, 0).UTC())
