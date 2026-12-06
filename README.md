@@ -1,3 +1,5 @@
+[![Built with Grok](https://img.shields.io/badge/Built_with-Grok-000000?style=flat&logo=xai&logoColor=white)](https://grok.com)
+
 # gocc — C Compiler for the Go Toolchain & Native x86-64
 
 A self-contained, production-ready C compiler written in pure Go supporting a broad subset of C23 & GNU C with **two full-featured backends**:
