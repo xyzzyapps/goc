@@ -20,16 +20,21 @@ func TestLuaDLL(t *testing.T) {
 	if name == "lua51.dll" {
 		defs = append(defs, "GOCC_LUA51=1")
 	}
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		Defines:    defs,
-		LinkLibs:   []string{trimDLLExt(name)},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        withPathPrepend(dir),
-	})
 	want := "lua_embed: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				Defines:    defs,
+				LinkLibs:   []string{trimDLLExt(name)},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        withPathPrepend(dir),
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }
 
 // TestNGHTTP3DLL tests real HTTP/3 QPACK header compression + frame round-trip
@@ -40,15 +45,20 @@ func TestNGHTTP3DLL(t *testing.T) {
 		t.Skip("libnghttp3-9.dll not installed")
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "nghttp3", "nghttp3_qpack.c")
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		LinkLibs:   []string{trimDLLExt(name)},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        withPathPrepend(dir),
-	})
 	want := "nghttp3_qpack: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				LinkLibs:   []string{trimDLLExt(name)},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        withPathPrepend(dir),
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }
 
 // TestMiniaudioHeader compiles upstream single-header miniaudio.h in headless
@@ -61,13 +71,18 @@ func TestMiniaudioHeader(t *testing.T) {
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "miniaudio", "miniaudio_dsp.c")
 	want := "miniaudio_dsp: PASS\n"
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:     harness.BackendNative,
-		Sources:     []string{src},
-		IncludeDirs: []string{hdrDir},
-		Defines:     []string{"MINIAUDIO_IMPLEMENTATION=1", "MA_NO_DEVICE_IO=1", "MA_NO_THREADING=1", "MA_NO_RUNTIME_LINKING=1"},
-	})
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:     backend,
+				Sources:     []string{src},
+				IncludeDirs: []string{hdrDir},
+				Defines:     []string{"MINIAUDIO_IMPLEMENTATION=1", "MA_NO_DEVICE_IO=1", "MA_NO_THREADING=1", "MA_NO_RUNTIME_LINKING=1"},
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }
 
 // TestTboxCore compiles core pure-C tbox modules when cached in tests/.cache/tbox.

@@ -22,6 +22,7 @@ extern double log(double x);
 extern double log10(double x);
 extern double log2(double x);
 extern double ldexp(double x, int exp);
+extern double frexp(double x, int *exp);
 
 // Power and absolute value functions
 extern double pow(double x, double y);

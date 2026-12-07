@@ -345,11 +345,15 @@ func (g *Native) preScanLocals(f *parser.FunctionDecl) (int, int) {
 			used = alignUp(used, 8) + 16
 		}
 	}
+	localTypes := make(map[string]parser.TypeSpec)
 	if needsSret(f.Type) {
 		used = alignUp(used, 8) + 8
 	}
 	for _, p := range f.Params {
 		addVar(p.Type)
+		if p.Name != "" {
+			localTypes[p.Name] = p.Type
+		}
 	}
 	var walkExpr func(e parser.Expr)
 	var walkStmt func(s parser.Stmt)
@@ -377,6 +381,15 @@ func (g *Native) preScanLocals(f *parser.FunctionDecl) (int, int) {
 				}
 			}
 			for _, a := range x.Args {
+				if id, ok := a.(*parser.IdentExpr); ok {
+					if lt, ok2 := localTypes[id.Name]; ok2 && isStructValType(lt) && lt.Size > 8 {
+						used = alignUp(used, 8) + alignUp(lt.Size, 8)
+					} else if gl, ok2 := g.globals[id.Name]; ok2 && isStructValType(gl.typ) && gl.typ.Size > 8 {
+						used = alignUp(used, 8) + alignUp(gl.typ.Size, 8)
+					}
+				} else if at := g.resolveType(a); isStructValType(at) && at.Size > 8 {
+					used = alignUp(used, 8) + alignUp(at.Size, 8)
+				}
 				walkExpr(a)
 			}
 		case *parser.BinaryExpr:
@@ -418,6 +431,9 @@ func (g *Native) preScanLocals(f *parser.FunctionDecl) (int, int) {
 		}
 		for _, it := range cs.Items {
 			if it.Decl != nil {
+				if it.Decl.Name != "" {
+					localTypes[it.Decl.Name] = it.Decl.Type
+				}
 				if !it.Decl.IsStatic {
 					addVar(it.Decl.Type)
 				}
@@ -562,7 +578,7 @@ func (g *Native) emitInitializedGlobal(name string, ts parser.TypeSpec, init par
 
 func (g *Native) emitGlobalInitList(ts parser.TypeSpec, il *parser.InitListExpr) {
 	totalSz := nativeSizeOf(ts)
-	if ts.Base == "struct" || ts.Base == "union" {
+	if (ts.Base == "struct" || ts.Base == "union") && ts.Pointers == 0 && ts.ArrayLen == 0 {
 		// Emit fields at exact offsets
 		vals := make(map[int]parser.Expr)
 		pos := 0
@@ -591,7 +607,11 @@ func (g *Native) emitGlobalInitList(ts parser.TypeSpec, il *parser.InitListExpr)
 				continue // union overlap
 			}
 			if expr, ok := vals[fi]; ok {
-				g.emitGlobalScalar(f.Type, expr)
+				if sub, isIL := expr.(*parser.InitListExpr); isIL {
+					g.emitGlobalInitList(f.Type, sub)
+				} else {
+					g.emitGlobalScalar(f.Type, expr)
+				}
 			} else {
 				fmt.Fprintf(&g.data, "\t.zero %d\n", nativeSizeOf(f.Type))
 			}
@@ -606,9 +626,7 @@ func (g *Native) emitGlobalInitList(ts parser.TypeSpec, il *parser.InitListExpr)
 	if elemSz < 1 {
 		elemSz = 8
 	}
-	elemTS := ts
-	elemTS.ArrayLen = 0
-	elemTS.Size = elemSz
+	elemTS := ts.ArrayElemType()
 	count := ts.ArrayLen
 	if count < len(il.Items) {
 		count = len(il.Items)
@@ -628,7 +646,11 @@ func (g *Native) emitGlobalInitList(ts parser.TypeSpec, il *parser.InitListExpr)
 	}
 	for i := 0; i < count; i++ {
 		if expr, ok := byIdx[i]; ok {
-			g.emitGlobalScalar(elemTS, expr)
+			if sub, isIL := expr.(*parser.InitListExpr); isIL {
+				g.emitGlobalInitList(elemTS, sub)
+			} else {
+				g.emitGlobalScalar(elemTS, expr)
+			}
 		} else {
 			fmt.Fprintf(&g.data, "\t.zero %d\n", elemSz)
 		}
@@ -932,9 +954,28 @@ func (g *Native) genFunction(f *parser.FunctionDecl) {
 	g.emit("\tpushq %%rbp")
 	g.emit("\tmovq %%rsp, %%rbp")
 	if frame > 0 {
-		g.emit("\tsubq $%d, %%rsp", frame)
+		if g.isWin64() && frame >= 4096 {
+			// Probe Windows stack guard pages in 4KB steps without clobbering arg regs.
+			probeL := g.label("chkstk")
+			doneL := g.label("chkstk_done")
+			g.emit("\tmovq $%d, %%r10", frame)
+			g.emit("%s:", probeL)
+			g.emit("\tcmpq $4096, %%r10")
+			g.emit("\tjbe %s", doneL)
+			g.emit("\tsubq $4096, %%rsp")
+			g.emit("\tmovq (%%rsp), %%r11")
+			g.emit("\tsubq $4096, %%r10")
+			g.emit("\tjmp %s", probeL)
+			g.emit("%s:", doneL)
+			g.emit("\tsubq %%r10, %%rsp")
+		} else {
+			g.emit("\tsubq $%d, %%rsp", frame)
+		}
 	}
 	g.out.WriteString(bodyBuf.String())
+	if f.Name == "main" && f.Type.Base == "void" && f.Type.Pointers == 0 {
+		g.emit("\txorq %%rax, %%rax")
+	}
 	g.emit(".Lepilogue_%s:", f.Name)
 	g.emit("\tleave")
 	g.emit("\tret")
@@ -1077,23 +1118,24 @@ func (g *Native) zeroStack(off, sz int) {
 	}
 }
 
-// genStructCopyToRbp copies sz bytes from address in %rax to off(%rbp).
+// genStructCopyToRbp copies sz bytes from address in %rax to off(%rbp)
+// without clobbering argument registers (%rcx, %rdx, %r8, %r9, %rsi, %rdi).
 func (g *Native) genStructCopyToRbp(dstOff, sz int) {
-	g.emit("\tmovq %%rax, %%rcx")
+	g.emit("\tmovq %%rax, %%r10")
 	pos := 0
 	for pos+8 <= sz {
-		g.emit("\tmovq %d(%%rcx), %%rdx", pos)
-		g.emit("\tmovq %%rdx, %d(%%rbp)", dstOff+pos)
+		g.emit("\tmovq %d(%%r10), %%r11", pos)
+		g.emit("\tmovq %%r11, %d(%%rbp)", dstOff+pos)
 		pos += 8
 	}
 	for pos+4 <= sz {
-		g.emit("\tmovl %d(%%rcx), %%edx", pos)
-		g.emit("\tmovl %%edx, %d(%%rbp)", dstOff+pos)
+		g.emit("\tmovl %d(%%r10), %%r11d", pos)
+		g.emit("\tmovl %%r11d, %d(%%rbp)", dstOff+pos)
 		pos += 4
 	}
 	for pos < sz {
-		g.emit("\tmovzbq %d(%%rcx), %%rdx", pos)
-		g.emit("\tmovb %%dl, %d(%%rbp)", dstOff+pos)
+		g.emit("\tmovzbq %d(%%r10), %%r11", pos)
+		g.emit("\tmovb %%r11b, %d(%%rbp)", dstOff+pos)
 		pos++
 	}
 }
@@ -1428,6 +1470,28 @@ func (g *Native) genStmt(s parser.Stmt) {
 			g.convertValue(et, g.retType)
 			if g.retType.IsFloat && g.retType.Pointers == 0 && g.retType.Size == 4 {
 				g.emit("\tcvtsd2ss %%xmm0, %%xmm0")
+			} else if !g.retType.IsFloat && g.retType.Pointers == 0 && g.retType.ArrayLen == 0 &&
+				g.retType.Base != "void" && !isStructValType(g.retType) && !isInt128Type(g.retType) && !isComplexType(g.retType) {
+				switch g.retType.Size {
+				case 1:
+					if g.retType.IsUnsigned || g.retType.IsBool {
+						g.emit("\tmovzbq %%al, %%rax")
+					} else {
+						g.emit("\tmovsbq %%al, %%rax")
+					}
+				case 2:
+					if g.retType.IsUnsigned {
+						g.emit("\tmovzwq %%ax, %%rax")
+					} else {
+						g.emit("\tmovswq %%ax, %%rax")
+					}
+				case 4:
+					if g.retType.IsUnsigned {
+						g.emit("\tmovl %%eax, %%eax")
+					} else {
+						g.emit("\tmovslq %%eax, %%rax")
+					}
+				}
 			}
 		} else {
 			g.emit("\txorq %%rax, %%rax")
@@ -1633,7 +1697,7 @@ func (g *Native) genInitAt(il *parser.InitListExpr, ts parser.TypeSpec, baseOff 
 		if i < len(il.Designators) {
 			desig = il.Designators[i]
 		}
-		if ts.Base == "struct" || ts.Base == "union" {
+		if (ts.Base == "struct" || ts.Base == "union") && ts.Pointers == 0 && ts.ArrayLen == 0 {
 			fIdx := pos
 			if desig.Field != "" {
 				for fi, f := range ts.Fields {
@@ -1647,6 +1711,16 @@ func (g *Native) genInitAt(il *parser.InitListExpr, ts parser.TypeSpec, baseOff 
 				f := ts.Fields[fIdx]
 				if sub, ok := it.(*parser.InitListExpr); ok {
 					g.genInitAt(sub, f.Type, baseOff+f.Off)
+				} else if isStructValType(f.Type) && !isStructValType(g.resolveType(it)) {
+					g.genInitAt(&parser.InitListExpr{Items: []parser.Expr{it}}, f.Type, baseOff+f.Off)
+				} else if f.Type.ArrayLen != 0 {
+					if se, ok := it.(*parser.StringExpr); ok && f.Type.Base == "char" && f.Type.Pointers == 0 {
+						for ci := 0; ci < len(se.Value) && ci < f.Type.Size; ci++ {
+							g.emit("\tmovb $%d, %d(%%rbp)", se.Value[ci], baseOff+f.Off+ci)
+						}
+					} else {
+						g.genInitAt(&parser.InitListExpr{Items: []parser.Expr{it}}, f.Type, baseOff+f.Off)
+					}
 				} else {
 					et := g.resolveType(it)
 					g.genExpr(it)
@@ -1674,13 +1748,15 @@ func (g *Native) genInitAt(il *parser.InitListExpr, ts parser.TypeSpec, baseOff 
 		if elemSz < 1 {
 			elemSz = 8
 		}
-		ft := ts
-		ft.ArrayLen = 0
-		ft.Size = elemSz
-		et := g.resolveType(it)
-		g.genExpr(it)
-		g.convertValue(et, ft)
-		g.storeAt(baseOff+elemIdx*elemSz, ft)
+		ft := ts.ArrayElemType()
+		if sub, ok := it.(*parser.InitListExpr); ok {
+			g.genInitAt(sub, ft, baseOff+elemIdx*elemSz)
+		} else {
+			et := g.resolveType(it)
+			g.genExpr(it)
+			g.convertValue(et, ft)
+			g.storeAt(baseOff+elemIdx*elemSz, ft)
+		}
 		pos = elemIdx + 1
 	}
 }
@@ -2054,6 +2130,39 @@ func (g *Native) emitIntBinOp(op string, un bool) {
 }
 
 func (g *Native) genCompoundAssign(baseOp string, left, right parser.Expr) {
+	// Bit-field compound assignment (e.g. c->x3 += expr)
+	if be, ok := left.(*parser.BinaryExpr); ok && (be.Op == "." || be.Op == "->") {
+		fd := g.fieldDecl(be.Left, be.Right)
+		if fd.Type.BitWidth > 0 {
+			addrSlot := g.allocTemp()
+			if be.Op == "." {
+				g.genAddr(be.Left)
+			} else {
+				g.genExpr(be.Left)
+			}
+			if fd.Off != 0 {
+				g.emit("\taddq $%d, %%rax", fd.Off)
+			}
+			g.emit("\tmovq %%rax, %d(%%rbp)", addrSlot)
+			rhsSlot := g.allocTemp()
+			g.genExpr(right)
+			rt := g.resolveType(right)
+			if rt.IsFloat && rt.Pointers == 0 {
+				g.emit("\tcvttsd2siq %%xmm0, %%rax")
+			}
+			g.emit("\tmovq %%rax, %d(%%rbp)", rhsSlot)
+			g.emit("\tmovq %d(%%rbp), %%rax", addrSlot)
+			g.loadBitField(fd)
+			g.emit("\tmovq %d(%%rbp), %%rcx", rhsSlot)
+			g.freeTemp()
+			g.emitIntBinOp(baseOp, fd.Type.IsUnsigned)
+			g.emit("\tmovq %d(%%rbp), %%rcx", addrSlot)
+			g.freeTemp()
+			g.storeBitField(fd)
+			return
+		}
+	}
+
 	addrSlot := g.allocTemp()
 	g.genAddr(left)
 	g.emit("\tmovq %%rax, %d(%%rbp)", addrSlot)
@@ -2544,6 +2653,29 @@ func (g *Native) genUn(e *parser.UnaryExpr) {
 		g.emit("\tmovq $%d, %%rax", g.sizeof(e.Operand))
 	case "++", "--":
 		ts := g.resolveType(e.Operand)
+		if ts.IsFloat && ts.Pointers == 0 {
+			addrSlot := g.allocTemp()
+			g.genAddr(e.Operand)
+			g.emit("\tmovq %%rax, %d(%%rbp)", addrSlot)
+			g.loadPtr(ts)
+			oldSlot := g.allocTemp()
+			g.emit("\tmovsd %%xmm0, %d(%%rbp)", oldSlot)
+			oneLab := g.floatLabel(1.0)
+			g.emit("\tmovsd %s(%%rip), %%xmm1", oneLab)
+			if e.Op == "++" {
+				g.emit("\taddsd %%xmm1, %%xmm0")
+			} else {
+				g.emit("\tsubsd %%xmm1, %%xmm0")
+			}
+			g.emit("\tmovq %d(%%rbp), %%rcx", addrSlot)
+			g.storePtr(ts)
+			if e.IsPost {
+				g.emit("\tmovsd %d(%%rbp), %%xmm0", oldSlot)
+			}
+			g.freeTemp()
+			g.freeTemp()
+			return
+		}
 		inc := 1
 		if ts.Pointers > 0 {
 			inc = nativePointeeSize(ts)
@@ -2689,9 +2821,55 @@ func (g *Native) resolveType(e parser.Expr) parser.TypeSpec {
 			if ts, ok := g.funcs[id.Name]; ok {
 				return ts
 			}
+			if alias, ok := nativeBuiltinLibcAlias[id.Name]; ok {
+				if ts, ok := g.funcs[alias]; ok {
+					return ts
+				}
+				if ts, ok := nativeBuiltinLibcTypes[id.Name]; ok {
+					return ts
+				}
+			}
 		}
 	}
 	return parser.TypeSpec{Base: "int", Size: 4}
+}
+
+var nativeBuiltinLibcAlias = map[string]string{
+	"__builtin_abort":   "abort",
+	"__builtin_abs":     "abs",
+	"__builtin_exit":    "exit",
+	"__builtin_labs":    "labs",
+	"__builtin_llabs":   "llabs",
+	"__builtin_memcmp":  "memcmp",
+	"__builtin_memcpy":  "memcpy",
+	"__builtin_memmove": "memmove",
+	"__builtin_memset":  "memset",
+	"__builtin_puts":    "puts",
+	"__builtin_strcat":  "strcat",
+	"__builtin_strchr":  "strchr",
+	"__builtin_strcmp":  "strcmp",
+	"__builtin_strcpy":  "strcpy",
+	"__builtin_strlen":  "strlen",
+	"__builtin_strncpy": "strncpy",
+}
+
+var nativeBuiltinLibcTypes = map[string]parser.TypeSpec{
+	"__builtin_abort":   {Base: "void", Size: 0},
+	"__builtin_abs":     {Base: "int", Size: 4},
+	"__builtin_exit":    {Base: "void", Size: 0},
+	"__builtin_labs":    {Base: "long", Size: 8},
+	"__builtin_llabs":   {Base: "long", Size: 8},
+	"__builtin_memcmp":  {Base: "int", Size: 4},
+	"__builtin_memcpy":  {Base: "void", Pointers: 1, Size: 8},
+	"__builtin_memmove": {Base: "void", Pointers: 1, Size: 8},
+	"__builtin_memset":  {Base: "void", Pointers: 1, Size: 8},
+	"__builtin_puts":    {Base: "int", Size: 4},
+	"__builtin_strcat":  {Base: "char", Pointers: 1, Size: 8},
+	"__builtin_strchr":  {Base: "char", Pointers: 1, Size: 8},
+	"__builtin_strcmp":  {Base: "int", Size: 4},
+	"__builtin_strcpy":  {Base: "char", Pointers: 1, Size: 8},
+	"__builtin_strlen":  {Base: "long", Size: 8, IsUnsigned: true},
+	"__builtin_strncpy": {Base: "char", Pointers: 1, Size: 8},
 }
 
 func (g *Native) genCall(e *parser.CallExpr) {
@@ -2737,8 +2915,11 @@ func (g *Native) genCallImpl(e *parser.CallExpr, sretSlot int, sretIsPtr bool) {
 			isIndirect = true
 		} else {
 			directName = id.Name
-			if _, known := g.funcParams[id.Name]; known {
-				isVararg = g.funcVarargs[id.Name]
+			if alias, ok := nativeBuiltinLibcAlias[directName]; ok {
+				directName = alias
+			}
+			if _, known := g.funcParams[directName]; known {
+				isVararg = g.funcVarargs[directName]
 			}
 		}
 	} else {
@@ -2878,32 +3059,35 @@ func (g *Native) genCallImpl(e *parser.CallExpr, sretSlot int, sretIsPtr bool) {
 		g.emit("\tcall %s", directName)
 	}
 
-	// Widen narrow scalar return values from external/internal ABI calls to 64-bit:
+	// Widen narrow scalar return values from direct external/internal ABI calls to 64-bit:
 	// - float (32-bit in %xmm0) -> double in %xmm0
 	// - signed/unsigned 1/2/4-byte integers (external Win64/SysV DLLs only guarantee EAX/AX/AL) -> full %rax
-	retTS := g.resolveType(e)
-	if retTS.IsFloat && retTS.Pointers == 0 && retTS.Size == 4 {
-		g.emit("\tcvtss2sd %%xmm0, %%xmm0")
-	} else if !retTS.IsFloat && retTS.Pointers == 0 && retTS.ArrayLen == 0 &&
-		retTS.Base != "void" && !isStructValType(retTS) && !isInt128Type(retTS) && !isComplexType(retTS) {
-		switch retTS.Size {
-		case 1:
-			if retTS.IsUnsigned || retTS.IsBool {
-				g.emit("\tmovzbq %%al, %%rax")
-			} else {
-				g.emit("\tmovsbq %%al, %%rax")
-			}
-		case 2:
-			if retTS.IsUnsigned {
-				g.emit("\tmovzwq %%ax, %%rax")
-			} else {
-				g.emit("\tmovswq %%ax, %%rax")
-			}
-		case 4:
-			if retTS.IsUnsigned {
-				g.emit("\tmovl %%eax, %%eax")
-			} else {
-				g.emit("\tmovslq %%eax, %%rax")
+	// Skip for indirect calls (gocc callees already widen in ReturnStmt, and resolveType lacks fn-ptr return type).
+	if !isIndirect {
+		retTS := g.resolveType(e)
+		if retTS.IsFloat && retTS.Pointers == 0 && retTS.Size == 4 {
+			g.emit("\tcvtss2sd %%xmm0, %%xmm0")
+		} else if !retTS.IsFloat && retTS.Pointers == 0 && retTS.ArrayLen == 0 &&
+			retTS.Base != "void" && !isStructValType(retTS) && !isInt128Type(retTS) && !isComplexType(retTS) {
+			switch retTS.Size {
+			case 1:
+				if retTS.IsUnsigned || retTS.IsBool {
+					g.emit("\tmovzbq %%al, %%rax")
+				} else {
+					g.emit("\tmovsbq %%al, %%rax")
+				}
+			case 2:
+				if retTS.IsUnsigned {
+					g.emit("\tmovzwq %%ax, %%rax")
+				} else {
+					g.emit("\tmovswq %%ax, %%rax")
+				}
+			case 4:
+				if retTS.IsUnsigned {
+					g.emit("\tmovl %%eax, %%eax")
+				} else {
+					g.emit("\tmovslq %%eax, %%rax")
+				}
 			}
 		}
 	}
@@ -2911,7 +3095,11 @@ func (g *Native) genCallImpl(e *parser.CallExpr, sretSlot int, sretIsPtr bool) {
 
 func (g *Native) paramType(e *parser.CallExpr, i int) (parser.TypeSpec, bool) {
 	if id, ok := e.Func.(*parser.IdentExpr); ok {
-		if ps, ok := g.funcParams[id.Name]; ok && i < len(ps) {
+		name := id.Name
+		if alias, ok := nativeBuiltinLibcAlias[name]; ok {
+			name = alias
+		}
+		if ps, ok := g.funcParams[name]; ok && i < len(ps) {
 			return ps[i].Type, true
 		}
 	}

@@ -17,14 +17,16 @@ type ARM64Generator struct {
 	BuildMode string
 	MainSymbol string
 
-	definedFuncs map[string]bool
-	funcTypes    map[string]parser.TypeSpec
-	funcParams   map[string][]parser.TypeSpec
-	funcVariadic map[string]bool
-	globals      map[string]parser.TypeSpec
-	usedRuntime  map[string]bool
-	constructors []string
-	destructors  []string
+	definedFuncs  map[string]bool
+	funcTypes     map[string]parser.TypeSpec
+	funcParams    map[string][]parser.TypeSpec
+	funcVariadic  map[string]bool
+	globals       map[string]parser.TypeSpec
+	usedRuntime   map[string]bool
+	usedExterns   map[string]bool
+	callbackFuncs []CallbackFunc
+	constructors  []string
+	destructors   []string
 
 	// Per-function state
 	curFuncName  string
@@ -103,11 +105,14 @@ func NewARM64() *ARM64Generator {
 		funcVariadic: make(map[string]bool),
 		globals:      make(map[string]parser.TypeSpec),
 		usedRuntime:  make(map[string]bool),
+		usedExterns:  make(map[string]bool),
 		floatMap:     make(map[uint64]string),
 	}
 }
 
 func (g *ARM64Generator) UsedRuntimeFuncs() map[string]bool { return g.usedRuntime }
+func (g *ARM64Generator) UsedExternFuncs() map[string]bool  { return g.usedExterns }
+func (g *ARM64Generator) CallbackFuncs() []CallbackFunc     { return g.callbackFuncs }
 func (g *ARM64Generator) Constructors() []string            { return g.constructors }
 func (g *ARM64Generator) GetMainSymbol() string             { return g.MainSymbol }
 
@@ -135,6 +140,9 @@ func (g *ARM64Generator) resolveSymbol(name string) string {
 	if rt, ok := runtimeFuncs[name]; ok {
 		g.markRuntime(rt)
 		return rt
+	}
+	if _, isGlob := g.globals[name]; !isGlob {
+		g.usedExterns[name] = true
 	}
 	return "·" + name
 }
@@ -550,6 +558,27 @@ func (g *ARM64Generator) Generate(prog *parser.Program) string {
 			Type: sl.typ,
 			Init: sl.init,
 		})
+	}
+
+	// Emit callback address-getter helpers when external DLL FFI functions are referenced
+	if len(g.usedExterns) > 0 {
+		emittedAddr := make(map[string]bool)
+		for _, decl := range prog.Decls {
+			fd, ok := decl.(*parser.FunctionDecl)
+			if !ok || fd.Body == nil || fd.IsExtern || fd.Name == "" || fd.Name == "main" || fd.IsVariadic || emittedAddr[fd.Name] {
+				continue
+			}
+			if !isCallbackEligible(fd) {
+				continue
+			}
+			emittedAddr[fd.Name] = true
+			g.callbackFuncs = append(g.callbackFuncs, CallbackFunc{Name: fd.Name, NArgs: len(fd.Params)})
+			g.emit("TEXT ·__gocc_addr_%s(SB), NOSPLIT, $0-8", fd.Name)
+			g.emit("\tMOVD $%s(SB), R0", g.resolveSymbol(fd.Name))
+			g.emit("\tMOVD R0, ret+0(FP)")
+			g.emit("\tRET")
+			g.emit("")
+		}
 	}
 
 	// Emit constructor runner if needed
@@ -1207,7 +1236,24 @@ func (g *ARM64Generator) genInitList(il *parser.InitListExpr, ts parser.TypeSpec
 			continue
 		}
 		if isStructValType(elemTS) {
+			if itemTS := g.resolveType(item); !isStructValType(itemTS) {
+				// C99 §6.7.9 brace-elided scalar initializer for nested struct (e.g. `BITMAPINFO bmi = { 0 };`)
+				g.genInitList(&parser.InitListExpr{Items: []parser.Expr{item}}, elemTS, storeOff)
+				continue
+			}
 			g.genStructValToAddr(item, storeOff, elemTS.Size)
+			continue
+		}
+		if elemTS.ArrayLen != 0 {
+			if se, ok := item.(*parser.StringExpr); ok && elemTS.Base == "char" && elemTS.Pointers == 0 {
+				for ci := 0; ci < len(se.Value) && ci < elemTS.Size; ci++ {
+					g.emit("\tMOVD $%d, R0", se.Value[ci])
+					g.emitAddrSP(storeOff+ci, "R14")
+					g.emit("\tMOVB R0, (R14)")
+				}
+				continue
+			}
+			g.genInitList(&parser.InitListExpr{Items: []parser.Expr{item}}, elemTS, storeOff)
 			continue
 		}
 		g.genExprConverted(item, elemTS)
@@ -1377,6 +1423,14 @@ func (g *ARM64Generator) genStmt(s parser.Stmt) {
 	case *parser.LabelStmt:
 		g.emit("lbl_%s_%s:", g.curFuncName, st.Name)
 		g.genStmt(st.Stmt)
+	case *parser.AsmStmt:
+		if st.Asm != "" {
+			for _, line := range strings.Split(st.Asm, "\n") {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					g.emit("\t%s", trimmed)
+				}
+			}
+		}
 	}
 }
 
@@ -2222,6 +2276,11 @@ func (g *ARM64Generator) genCall(e *parser.CallExpr) {
 		if g.genVariadicRuntimeCall(id.Name, e.Args) {
 			return
 		}
+		if g.funcVariadic[id.Name] && !g.definedFuncs[id.Name] {
+			if g.genExternalVariadicCall(id.Name, e.Args) {
+				return
+			}
+		}
 		if rt, ok := g.funcTypes[id.Name]; ok && needsSret(rt) {
 			bufOff := g.allocLocalAnon(alignUp(rt.Size, 8))
 			ptrTmp := g.allocTemp()
@@ -2491,7 +2550,7 @@ func (g *ARM64Generator) resolveType(e parser.Expr) parser.TypeSpec {
 			case "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
 				"exp", "log", "log10", "log2", "pow", "floor", "ceil", "trunc",
 				"round", "fabs", "fmod", "hypot", "cbrt", "sinh", "cosh", "tanh",
-				"fmax", "fmin", "copysign", "ldexp", "atof", "strtod", "strtof":
+				"fmax", "fmin", "copysign", "ldexp", "frexp", "difftime", "atof", "strtod", "strtof":
 				return parser.TypeSpec{Base: "double", Size: 8, IsFloat: true}
 			}
 		}

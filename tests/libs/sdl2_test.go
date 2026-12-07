@@ -16,13 +16,18 @@ func TestSDL2Headless(t *testing.T) {
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "sdl2", "sdl2_headless.c")
 	env := append(withPathPrepend(dir), "SDL_VIDEODRIVER=dummy", "SDL_AUDIODRIVER=dummy")
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		LinkLibs:   []string{trimDLLExt(name)},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        env,
-	})
 	want := "sdl2_headless: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				LinkLibs:   []string{trimDLLExt(name)},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        env,
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }

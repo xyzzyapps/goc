@@ -18,15 +18,20 @@ func TestCurlDLLOffline(t *testing.T) {
 		t.Skip("libcurl-4.dll / libcurl.dll not installed")
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "curl", "curl_ffi.c")
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		LinkLibs:   []string{trimDLLExt(name)},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        withPathPrepend(dir),
-	})
 	want := "curl_ffi: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				LinkLibs:   []string{trimDLLExt(name)},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        withPathPrepend(dir),
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }
 
 // TestCurlPureCModules compiles standalone pure-C helper modules from upstream

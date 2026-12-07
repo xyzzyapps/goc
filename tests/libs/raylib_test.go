@@ -17,13 +17,18 @@ func TestRaylibBrickoutCompile(t *testing.T) {
 	if _, err := os.Stat(brickout); err != nil {
 		t.Skipf("brickout.c not present: %v", err)
 	}
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:     harness.BackendNative,
-		Sources:     []string{brickout},
-		CompileOnly: true,
-	})
-	if res.CompileErr != nil {
-		t.Fatalf("brickout.c compile failed: %v", res.CompileErr)
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:     backend,
+				Sources:     []string{brickout},
+				CompileOnly: true,
+			})
+			if res.CompileErr != nil {
+				t.Fatalf("brickout.c compile failed on %s: %v\n%s", backend, res.CompileErr, res.CompileOut)
+			}
+		})
 	}
 }
 
@@ -37,13 +42,18 @@ func TestRaylibDLLHeadlessABI(t *testing.T) {
 		t.Skipf("libraylib.dll not present at %s", dllPath)
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "raylib", "raylib_abi.c")
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		LinkLibs:   []string{"libraylib"},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        withPathPrepend(gamesDir),
-	})
 	want := "raylib_abi: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				LinkLibs:   []string{"libraylib"},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        withPathPrepend(gamesDir),
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }

@@ -47,11 +47,14 @@ type Generator struct {
 	funcTypes    map[string]parser.TypeSpec
 	funcParams   map[string][]parser.TypeSpec
 	funcVariadic map[string]bool
-	definedFuncs map[string]bool
-	strongFuncs  map[string]bool
-	strongGlobs  map[string]bool
-	constructors []string
-	usedRuntime  map[string]bool
+	definedFuncs  map[string]bool
+	bodyFuncs     map[string]bool
+	strongFuncs   map[string]bool
+	strongGlobs   map[string]bool
+	constructors  []string
+	usedRuntime   map[string]bool
+	usedExterns   map[string]bool
+	callbackFuncs []CallbackFunc
 	labelSeq     int
 	staticSeq    int
 	hasReturn    bool
@@ -89,6 +92,22 @@ func (g *Generator) Constructors() []string {
 	return append([]string(nil), g.constructors...)
 }
 
+// UsedExternFuncs returns the set of external (non-gocrt, non-defined) C function
+// names referenced during the last Generate call.
+func (g *Generator) UsedExternFuncs() map[string]bool {
+	out := make(map[string]bool, len(g.usedExterns))
+	for k, v := range g.usedExterns {
+		out[k] = v
+	}
+	return out
+}
+
+// CallbackFuncs returns defined C functions for which __gocc_addr_<name> helpers
+// were emitted to support dynamic DLL callback registration.
+func (g *Generator) CallbackFuncs() []CallbackFunc {
+	return append([]CallbackFunc(nil), g.callbackFuncs...)
+}
+
 func (g *Generator) Generate(prog *parser.Program) string {
 	parser.PruneUnreachableStatics(prog)
 	parser.FoldProgram(prog)
@@ -100,10 +119,13 @@ func (g *Generator) Generate(prog *parser.Program) string {
 	g.funcParams = make(map[string][]parser.TypeSpec)
 	g.funcVariadic = make(map[string]bool)
 	g.definedFuncs = make(map[string]bool)
+	g.bodyFuncs = make(map[string]bool)
 	g.strongFuncs = make(map[string]bool)
 	g.strongGlobs = make(map[string]bool)
 	g.constructors = nil
 	g.usedRuntime = make(map[string]bool)
+	g.usedExterns = make(map[string]bool)
+	g.callbackFuncs = nil
 	g.strings = make(map[string]string)
 	g.wstrings = make(map[string]string)
 	g.floats = make(map[uint64]string)
@@ -140,8 +162,11 @@ func (g *Generator) Generate(prog *parser.Program) string {
 			g.funcParams[d.Name] = pts
 			g.funcVariadic[d.Name] = d.IsVariadic
 			g.definedFuncs[d.Name] = true
-			if d.Body != nil && !d.IsExtern && !d.IsWeak {
-				g.strongFuncs[d.Name] = true
+			if (d.Body != nil && !d.IsExtern) || d.Alias != "" {
+				g.bodyFuncs[d.Name] = true
+				if d.Body != nil && !d.IsExtern && !d.IsWeak {
+					g.strongFuncs[d.Name] = true
+				}
 			}
 		}
 	}
@@ -182,6 +207,27 @@ func (g *Generator) Generate(prog *parser.Program) string {
 			}
 			emittedGlobs[d.Name] = true
 			g.genGlobal(d)
+		}
+	}
+
+	if len(g.usedExterns) > 0 {
+		emittedAddr := make(map[string]bool)
+		for _, decl := range prog.Decls {
+			fd, ok := decl.(*parser.FunctionDecl)
+			if !ok || fd.Body == nil || fd.IsExtern || fd.Name == "" || fd.Name == "main" || fd.IsVariadic || emittedAddr[fd.Name] {
+				continue
+			}
+			if !isCallbackEligible(fd) {
+				continue
+			}
+			emittedAddr[fd.Name] = true
+			emittedAnyFunc = true
+			g.callbackFuncs = append(g.callbackFuncs, CallbackFunc{Name: fd.Name, NArgs: len(fd.Params)})
+			g.emit("TEXT ·__gocc_addr_%s(SB), NOSPLIT, $0-8", fd.Name)
+			g.emit("\tLEAQ ·%s(SB), AX", g.exportName(fd.Name))
+			g.emit("\tMOVQ AX, ret+0(FP)")
+			g.emit("\tRET")
+			g.emit("")
 		}
 	}
 
@@ -598,6 +644,15 @@ func (g *Generator) countArgsInExpr(e parser.Expr) int {
 	switch expr := e.(type) {
 	case *parser.CallExpr:
 		n := len(expr.Args) + 4
+		if id, ok := expr.Func.(*parser.IdentExpr); ok {
+			slots := 0
+			for _, pt := range g.funcParams[id.Name] {
+				slots += paramSlotBytes(pt) / 8
+			}
+			if slots+4 > n {
+				n = slots + 4
+			}
+		}
 		for _, arg := range expr.Args {
 			if n2 := g.countArgsInExpr(arg); n2 > n {
 				n = n2
@@ -1159,7 +1214,7 @@ func (g *Generator) genInitList(initList *parser.InitListExpr, ts parser.TypeSpe
 		var elemTS parser.TypeSpec
 		elemTS.Size = 8
 		var fieldBitOff int
-		if ts.Base == "struct" || ts.Base == "union" {
+		if (ts.Base == "struct" || ts.Base == "union") && ts.Pointers == 0 && ts.ArrayLen == 0 {
 			fieldIdx := posIdx
 			if desig.Field != "" {
 				for fi, f := range ts.Fields {
@@ -1219,7 +1274,22 @@ func (g *Generator) genInitList(initList *parser.InitListExpr, ts parser.TypeSpe
 			continue
 		}
 		if isStructValType(elemTS) {
+			if itemTS := g.resolveType(item); !isStructValType(itemTS) {
+				// C99 §6.7.9 brace-elided scalar initializer for nested struct (e.g. `BITMAPINFO bmi = { 0 };`)
+				g.genInitList(&parser.InitListExpr{Items: []parser.Expr{item}}, elemTS, storeOff)
+				continue
+			}
 			g.genStoreStructToAddr(elemTS, storeOff, item)
+			continue
+		}
+		if elemTS.ArrayLen != 0 {
+			if se, ok := item.(*parser.StringExpr); ok && elemTS.Base == "char" && elemTS.Pointers == 0 {
+				for ci := 0; ci < len(se.Value) && ci < elemTS.Size; ci++ {
+					g.emit("\tMOVB $%d, %d(SP)", se.Value[ci], storeOff+ci)
+				}
+				continue
+			}
+			g.genInitList(&parser.InitListExpr{Items: []parser.Expr{item}}, elemTS, storeOff)
 			continue
 		}
 		storeSz := elemTS.Size
@@ -1366,10 +1436,12 @@ func (g *Generator) genWhileStmt(s *parser.WhileStmt) {
 
 func (g *Generator) genDoWhileStmt(s *parser.DoWhileStmt) {
 	loopL := g.label("doloop")
+	condL := g.label("docond")
 	endL := g.label("doloop_end")
-	g.pushLoop(endL, loopL)
+	g.pushLoop(endL, condL)
 	g.emit("%s:", loopL)
 	g.genStmt(s.Body)
+	g.emit("%s:", condL)
 	g.genCondToAX(s.Cond)
 	g.emit("\tCMPQ AX, $0")
 	g.emit("\tJNE %s", loopL)
@@ -1695,13 +1767,18 @@ func (g *Generator) genIdentExpr(e *parser.IdentExpr) {
 		}
 	}
 	// Function designator -> load function address for callbacks / qsort / function pointers
-	if g.definedFuncs[e.Name] {
+	if g.bodyFuncs[e.Name] {
 		g.emit("\tLEAQ ·%s(SB), AX", g.exportName(e.Name))
 		return
 	}
 	if sym, ok := runtimeFuncs[e.Name]; ok {
 		g.markRuntime(sym)
 		g.emit("\tLEAQ %s(SB), AX", sym)
+		return
+	}
+	if g.definedFuncs[e.Name] {
+		g.usedExterns[e.Name] = true
+		g.emit("\tLEAQ ·%s(SB), AX", g.exportName(e.Name))
 		return
 	}
 	g.emit("\tMOVQ ·%s(SB), AX", g.exportName(e.Name))
@@ -2910,6 +2987,11 @@ func (g *Generator) genCallExpr(e *parser.CallExpr) {
 		if g.genVariadicRuntimeCall(id.Name, e.Args) {
 			return
 		}
+		if g.funcVariadic[id.Name] && !g.bodyFuncs[id.Name] {
+			if g.genExternalVariadicCall(id.Name, e.Args) {
+				return
+			}
+		}
 		if rt, ok := g.funcTypes[id.Name]; ok && needsSret(rt) {
 			bufOff := g.allocLocalAnon(alignUp(rt.Size, 8))
 			ptrTmp := g.allocTemp()
@@ -3050,6 +3132,9 @@ func (g *Generator) genCallExprWithSret(e *parser.CallExpr, sretPtrTemp int) {
 		g.emit("\tCALL %s(SB)", sym)
 		isRuntime = true
 	} else {
+		if !g.bodyFuncs[calleeName] {
+			g.usedExterns[calleeName] = true
+		}
 		g.emit("\tCALL ·%s(SB)", g.exportName(calleeName))
 	}
 

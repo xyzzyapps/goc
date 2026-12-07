@@ -63,6 +63,82 @@ func (g *ARM64Generator) genVariadicRuntimeCall(name string, args []parser.Expr)
 	return true
 }
 
+// genExternalVariadicCall packs variadic arguments for an external (non-gocrt,
+// non-C-defined) variadic function into (fixed..., nargs, argsPtr) on ARM64 ABI0.
+func (g *ARM64Generator) genExternalVariadicCall(name string, args []parser.Expr) bool {
+	if _, isRt := runtimeFuncs[name]; isRt {
+		return false
+	}
+	paramSpecs := g.funcParams[name]
+	fixedN := len(paramSpecs)
+	if len(args) < fixedN {
+		fixedN = len(args)
+	}
+	fixedArgs := args[:fixedN]
+	varArgs := args[fixedN:]
+
+	fixedTemps := make([]int, len(fixedArgs))
+	for i, a := range fixedArgs {
+		if i < len(paramSpecs) && isFloatType(paramSpecs[i]) {
+			g.genExprAsFloat(a)
+			t := g.allocTemp()
+			g.emitStoreFloatSP("F0", t)
+			fixedTemps[i] = t
+		} else {
+			g.genExprAsInt(a)
+			t := g.allocTemp()
+			g.emitStoreSP("R0", t)
+			fixedTemps[i] = t
+		}
+	}
+
+	varBase := 0
+	if len(varArgs) > 0 {
+		varBase = g.allocTempN(len(varArgs))
+		for i, a := range varArgs {
+			ts := g.resolveType(a)
+			if isFloatType(ts) {
+				g.genExprAsFloat(a)
+				g.emitStoreFloatSP("F0", varBase+i*8)
+			} else {
+				g.genExprAsInt(a)
+				g.emitStoreSP("R0", varBase+i*8)
+			}
+		}
+	}
+
+	for i, t := range fixedTemps {
+		g.emitLoadSP(t, "R0")
+		g.emitStoreSP("R0", 8+i*8)
+	}
+	g.emit("\tMOVD $%d, R0", len(varArgs))
+	g.emitStoreSP("R0", 8+fixedN*8)
+	if len(varArgs) > 0 {
+		g.emitAddrSP(varBase, "R0")
+		g.emitStoreSP("R0", 8+(fixedN+1)*8)
+	} else {
+		g.emitStoreSP("ZR", 8+(fixedN+1)*8)
+	}
+
+	g.usedExterns[name] = true
+	g.emit("\tBL %s(SB)", g.resolveSymbol(name))
+	retOff := 8 + (fixedN+2)*8
+	retTS, hasRet := g.funcTypes[name]
+	if !hasRet || !(retTS.Base == "void" && retTS.Pointers == 0) {
+		if hasRet && isFloatType(retTS) {
+			g.emitLoadFloatSP(retOff, "F0")
+		} else {
+			g.emitLoadSP(retOff, "R0")
+		}
+	}
+
+	if len(varArgs) > 0 {
+		g.freeTempN(len(varArgs))
+	}
+	g.freeTempN(len(fixedTemps))
+	return true
+}
+
 // --- User variadic va_start / va_arg / va_copy / va_end ---
 
 func (g *ARM64Generator) genVaArg(e *parser.VaArgExpr) {
@@ -397,6 +473,32 @@ func (g *ARM64Generator) genBuiltinCall(name string, args []parser.Expr) bool {
 			g.emit("\tCLZ R0, R0")
 		}
 		return true
+	case "__builtin_ffs":
+		if len(args) >= 1 {
+			g.genExprAsInt(args[0])
+			g.emit("\tMOVWU R0, R0")
+			doneL := g.label("ffs_done")
+			g.emit("\tCBZ R0, %s", doneL)
+			g.emit("\tRBITW R0, R0")
+			g.emit("\tCLZW R0, R0")
+			g.emit("\tADD $1, R0, R0")
+			g.emit("%s:", doneL)
+		}
+		return true
+	case "__builtin_ffsl", "__builtin_ffsll":
+		if len(args) >= 1 {
+			g.genExprAsInt(args[0])
+			doneL := g.label("ffs_done")
+			g.emit("\tCBZ R0, %s", doneL)
+			g.emit("\tRBIT R0, R0")
+			g.emit("\tCLZ R0, R0")
+			g.emit("\tADD $1, R0, R0")
+			g.emit("%s:", doneL)
+		}
+		return true
+	case "__builtin_trap", "__builtin_unreachable":
+		g.emit("\tWORD $0xd4200020") // BRK #1
+		return true
 	case "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll":
 		if len(args) >= 1 {
 			g.genExprAsInt(args[0])
@@ -444,6 +546,15 @@ func (g *ARM64Generator) genBuiltinCall(name string, args []parser.Expr) bool {
 	case "__sync_synchronize", "__atomic_thread_fence", "__atomic_signal_fence":
 		g.emit("\tDMB $0xb")
 		return true
+	case "__sync_lock_release":
+		if len(args) >= 1 {
+			pt := g.resolveType(args[0])
+			sz := pointeeSize(pt)
+			g.genExprAsInt(args[0])
+			g.emit("\tDMB $0xb")
+			g.emit("\t%s ZR, (R0)", arm64StoreOp(sz))
+		}
+		return true
 	case "__atomic_load_n":
 		if len(args) >= 1 {
 			pt := g.resolveType(args[0])
@@ -475,7 +586,8 @@ func (g *ARM64Generator) genBuiltinCall(name string, args []parser.Expr) bool {
 		"__sync_or_and_fetch", "__sync_xor_and_fetch",
 		"__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and",
 		"__atomic_fetch_or", "__atomic_fetch_xor",
-		"__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_exchange_n",
+		"__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_and_fetch",
+		"__atomic_or_fetch", "__atomic_xor_fetch", "__atomic_exchange_n",
 		"__sync_lock_test_and_set":
 		if len(args) >= 2 {
 			g.genAtomicRMW(name, args[0], args[1])
@@ -604,17 +716,17 @@ func (g *ARM64Generator) genAtomicRMW(name string, ptrExpr, valExpr parser.Expr)
 		retNew = true
 	case "__sync_fetch_and_and", "__atomic_fetch_and":
 		g.emit("\tAND R1, R0, R3")
-	case "__sync_and_and_fetch":
+	case "__sync_and_and_fetch", "__atomic_and_fetch":
 		g.emit("\tAND R1, R0, R3")
 		retNew = true
 	case "__sync_fetch_and_or", "__atomic_fetch_or":
 		g.emit("\tORR R1, R0, R3")
-	case "__sync_or_and_fetch":
+	case "__sync_or_and_fetch", "__atomic_or_fetch":
 		g.emit("\tORR R1, R0, R3")
 		retNew = true
 	case "__sync_fetch_and_xor", "__atomic_fetch_xor":
 		g.emit("\tEOR R1, R0, R3")
-	case "__sync_xor_and_fetch":
+	case "__sync_xor_and_fetch", "__atomic_xor_fetch":
 		g.emit("\tEOR R1, R0, R3")
 		retNew = true
 	default: // exchange

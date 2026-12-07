@@ -12,5 +12,7 @@ typedef unsigned int   wint_t;
 extern unsigned long wcslen(const wchar_t *s);
 extern int wcscmp(const wchar_t *a, const wchar_t *b);
 extern wchar_t *wcscpy(wchar_t *dst, const wchar_t *src);
+extern wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, unsigned long n);
+extern wchar_t *wcscat(wchar_t *dst, const wchar_t *src);
 
 #endif

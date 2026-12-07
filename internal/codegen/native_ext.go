@@ -66,6 +66,11 @@ func (g *Native) genVaArg(e *parser.VaArgExpr) {
 		g.emit("\tmovsd (%%rax), %%xmm0")
 		return
 	}
+	if isStructValType(e.Type) && e.Type.Size > 8 {
+		// Win64 passes >8-byte structs by hidden pointer inside the 8-byte va_list slot.
+		g.emit("\tmovq (%%rax), %%rax")
+		return
+	}
 	g.loadPtr(e.Type)
 }
 

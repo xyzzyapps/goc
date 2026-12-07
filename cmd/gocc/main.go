@@ -51,6 +51,35 @@ var miniraySyms = map[string]bool{
 	"IsKeyDown":         true,
 }
 
+var winCompatSyms = map[string]bool{
+	"snprintf":   true,
+	"vsnprintf":  true,
+	"strdup":     true,
+	"strndup":    true,
+	"strnlen":    true,
+	"strcasecmp": true,
+	"isblank":    true,
+	"llabs":      true,
+	"atoll":      true,
+	"strtoll":    true,
+	"strtoull":   true,
+	"strtof":     true,
+	"imaxabs":    true,
+	"strtoimax":  true,
+	"strtoumax":  true,
+	"isnan":      true,
+	"isinf":      true,
+	"isfinite":   true,
+	"copysign":   true,
+	"trunc":      true,
+	"round":      true,
+	"fmax":       true,
+	"fmin":       true,
+	"log2":       true,
+	"cbrt":       true,
+	"hypot":      true,
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -340,13 +369,59 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			g.MainSymbol = mainSym
 			return g, g.Generate(prog)
 		}
+
+		// Auto-bundle runtime/miniray.c in --go mode when user calls miniray
+		// symbols without passing external -lraylib (parity with native mode).
+		maybeBundleMiniray := func(gen codegen.GoCodegen, mainSym string) (codegen.GoCodegen, string, bool) {
+			for _, lib := range linkLibs {
+				if strings.Contains(strings.ToLower(lib), "raylib") {
+					return gen, "", false
+				}
+			}
+			needsMiniray := false
+			for u := range gen.UsedExternFuncs() {
+				if miniraySyms[u] {
+					needsMiniray = true
+					break
+				}
+			}
+			if !needsMiniray {
+				return gen, "", false
+			}
+			p := findRuntimeFile("miniray.c")
+			if p == "" {
+				return gen, "", false
+			}
+			src, err := readAndPreprocess(p, nil, includeDirs, defines, true, stderr)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: runtime miniray.c: %v\n", err)
+				return nil, "", true
+			}
+			rtDecls, errs := compileSource(p, src)
+			if len(errs) > 0 {
+				printErrors(stderr, errs)
+				return nil, "", true
+			}
+			parser.MangleTUStatics(rtDecls, "__miniray_")
+			allDecls = append(allDecls, rtDecls...)
+			prog = &parser.Program{Decls: allDecls}
+			g2, asm2 := newGoGen(mainSym)
+			return g2, asm2, true
+		}
+
 		if emitGoPkgDir != "" {
 			pkg := goPkgName
 			if pkg == "" || pkg == "main" {
 				pkg = filepath.Base(emitGoPkgDir)
 			}
 			gen, asm := newGoGen("")
-			bridge := codegen.GenerateGoBridge(gen, prog, pkg)
+			if g2, asm2, changed := maybeBundleMiniray(gen, ""); changed {
+				if g2 == nil {
+					return 1
+				}
+				gen, asm = g2, asm2
+			}
+			bridge := codegen.GenerateGoBridgeWithLibs(gen, prog, pkg, linkLibs)
 			if err := os.MkdirAll(emitGoPkgDir, 0755); err != nil {
 				fmt.Fprintf(stderr, "error: mkdir %s: %v\n", emitGoPkgDir, err)
 				return 1
@@ -370,8 +445,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			mainSym = "goc_c_main"
 		}
 		gen, asm := newGoGen(mainSym)
+		if !wantGoAsm {
+			if g2, asm2, changed := maybeBundleMiniray(gen, mainSym); changed {
+				if g2 == nil {
+					return 1
+				}
+				gen, asm = g2, asm2
+			}
+		}
 		if emitGoBridge != "" {
-			bridge := codegen.GenerateGoBridge(gen, prog, goPkgName)
+			bridge := codegen.GenerateGoBridgeWithLibs(gen, prog, goPkgName, linkLibs)
 			if err := os.WriteFile(emitGoBridge, []byte(bridge), 0644); err != nil {
 				fmt.Fprintf(stderr, "error: writing bridge %s: %v\n", emitGoBridge, err)
 				return 1
@@ -380,7 +463,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if wantGoAsm {
 			return writeOutput(outputPath, []byte(asm), 0644, stdout, stderr)
 		}
-		return buildGoExecutable(gen, prog, asm, outputPath, targetOS, effArch, stderr)
+		return buildGoExecutable(gen, prog, asm, outputPath, targetOS, effArch, linkLibs, subsystem, stderr)
 	}
 
 	effOS := targetOS
@@ -538,18 +621,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	// 2. Pull in bundled runtime/win_compat.c on Windows when user references
-	//    C99 functions absent from legacy msvcrt.dll (snprintf / vsnprintf).
-	if effOS == "windows" {
+	//    C99 functions absent from legacy msvcrt.dll.
+	if effOS == "windows" && !staticLink {
 		needsWinCompat := false
 		for _, u := range merged.Undef {
-			if u == "snprintf" || u == "vsnprintf" {
+			if winCompatSyms[u] {
 				needsWinCompat = true
 				break
 			}
 		}
 		if needsWinCompat {
 			if p := findRuntimeFile("win_compat.c"); p != "" {
-				rtObj, err := compileToNativeObject(p, includeDirs, defines, stderr)
+				rtObj, err := compileWinCompatObject(p, effOS, includeDirs, defines, merged.Labels, stderr)
 				if err != nil {
 					fmt.Fprintf(stderr, "error: runtime win_compat.c: %v\n", err)
 					return 1
@@ -685,8 +768,8 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, "  -D name[=val]         Define preprocessor macro\n")
 	fmt.Fprintf(w, "  -o file               Output path ('-' for stdout)\n")
 	fmt.Fprintf(w, "  -buildmode mode       default|c-static (--go mode only)\n")
-	fmt.Fprintf(w, "  -subsystem kind       console|gui (native Windows PE only)\n")
-	fmt.Fprintf(w, "  -l lib                Link against DLL (native Windows PE only)\n")
+	fmt.Fprintf(w, "  -subsystem kind       console|gui (Windows PE / --go)\n")
+	fmt.Fprintf(w, "  -l lib                Link against external DLL (Windows PE / --go)\n")
 	fmt.Fprintf(w, "  -v, --version         Print version information\n")
 }
 
@@ -733,7 +816,7 @@ func runArchiveMode(args []string, outputPath string, stdout, stderr io.Writer) 
 	return writeOutput(outFile, raw, 0644, stdout, stderr)
 }
 
-func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputPath, targetOS, targetArch string, stderr io.Writer) int {
+func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputPath, targetOS, targetArch string, linkLibs []string, subsystem string, stderr io.Writer) int {
 	absOut, err := filepath.Abs(outputPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: resolve output path: %v\n", err)
@@ -746,7 +829,7 @@ func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputP
 	}
 	defer os.RemoveAll(tmpDir)
 
-	bridge := codegen.GenerateGoBridge(gen, prog, "main")
+	bridge := codegen.GenerateGoBridgeWithLibs(gen, prog, "main", linkLibs)
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(bridge), 0644); err != nil {
 		fmt.Fprintf(stderr, "error: write bridge: %v\n", err)
 		return 1
@@ -782,13 +865,18 @@ func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputP
 		return 1
 	}
 
-	cmd := exec.Command("go", "build", "-o", absOut, ".")
-	cmd.Dir = tmpDir
-	env := os.Environ()
 	effOS := targetOS
 	if effOS == "" {
 		effOS = runtime.GOOS
 	}
+	buildArgs := []string{"build"}
+	if effOS == "windows" && subsystem == "gui" {
+		buildArgs = append(buildArgs, "-ldflags=-H=windowsgui")
+	}
+	buildArgs = append(buildArgs, "-o", absOut, ".")
+	cmd := exec.Command("go", buildArgs...)
+	cmd.Dir = tmpDir
+	env := os.Environ()
 	if effOS != runtime.GOOS || targetArch != runtime.GOARCH {
 		env = append(env, "CGO_ENABLED=0", "GOOS="+effOS, "GOARCH="+targetArch)
 	}
@@ -876,6 +964,31 @@ func compileToNativeObjectForOS(path, targetOS string, includes, defines []strin
 	gen := codegen.NewNative()
 	gen.TargetOS = targetOS
 	asm := gen.Generate(&parser.Program{Decls: decls})
+	return asmx64.Assemble(asm)
+}
+
+func compileWinCompatObject(path, targetOS string, includes, defines []string, existing map[string]int, stderr io.Writer) (*asmx64.Object, error) {
+	src, err := readAndPreprocess(path, nil, includes, defines, false, stderr)
+	if err != nil {
+		return nil, err
+	}
+	decls, errs := compileSource(path, src)
+	if len(errs) > 0 {
+		printErrors(stderr, errs)
+		return nil, fmt.Errorf("parse errors in %s", path)
+	}
+	filtered := make([]parser.Node, 0, len(decls))
+	for _, d := range decls {
+		if fd, ok := d.(*parser.FunctionDecl); ok && fd.Body != nil {
+			if _, dup := existing[fd.Name]; dup {
+				continue
+			}
+		}
+		filtered = append(filtered, d)
+	}
+	gen := codegen.NewNative()
+	gen.TargetOS = targetOS
+	asm := gen.Generate(&parser.Program{Decls: filtered})
 	return asmx64.Assemble(asm)
 }
 

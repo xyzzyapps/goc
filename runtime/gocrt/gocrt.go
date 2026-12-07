@@ -49,8 +49,15 @@ type allocation struct {
 }
 
 var (
-	heapMu sync.Mutex
-	heap   = make(map[int64]*allocation)
+	heapMu      sync.Mutex
+	heap        = make(map[int64]*allocation)
+	freeList    = make(map[int64][]*allocation)
+	freeListCnt int
+)
+
+const (
+	maxFreeBlockSize = 65536
+	maxFreeBlocks    = 32
 )
 
 // Malloc allocates size bytes of uninitialized storage.
@@ -59,6 +66,18 @@ func Malloc(size int64) int64 {
 	if size <= 0 {
 		return 0
 	}
+	heapMu.Lock()
+	if bucket := freeList[size]; len(bucket) > 0 {
+		a := bucket[len(bucket)-1]
+		freeList[size] = bucket[:len(bucket)-1]
+		freeListCnt--
+		ptr := int64(uintptr(unsafe.Pointer(&a.buf[0])))
+		heap[ptr] = a
+		heapMu.Unlock()
+		return ptr
+	}
+	heapMu.Unlock()
+
 	buf := make([]byte, size)
 	p := &runtime.Pinner{}
 	p.Pin(&buf[0])
@@ -79,6 +98,13 @@ func Free(ptr int64) {
 	a, ok := heap[ptr]
 	if ok {
 		delete(heap, ptr)
+		sz := int64(len(a.buf))
+		if sz > 0 && sz <= maxFreeBlockSize && freeListCnt < maxFreeBlocks {
+			freeList[sz] = append(freeList[sz], a)
+			freeListCnt++
+			heapMu.Unlock()
+			return
+		}
 	}
 	heapMu.Unlock()
 	if ok {

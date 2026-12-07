@@ -3,6 +3,7 @@
 #define STDIO_H
 
 #include <stddef.h>
+#include <stdarg.h>
 
 #ifndef EOF
 #define EOF (-1)
@@ -26,6 +27,10 @@ extern int printf(const char *format, ...);
 extern int sprintf(char *dest, const char *format, ...);
 extern int snprintf(char *dest, unsigned long n, const char *format, ...);
 extern int fprintf(FILE *stream, const char *format, ...);
+extern int vprintf(const char *format, va_list ap);
+extern int vsprintf(char *dest, const char *format, va_list ap);
+extern int vsnprintf(char *dest, unsigned long n, const char *format, va_list ap);
+extern int vfprintf(FILE *stream, const char *format, va_list ap);
 extern int sscanf(const char *s, const char *format, ...);
 extern int fscanf(FILE *stream, const char *format, ...);
 extern int scanf(const char *format, ...);

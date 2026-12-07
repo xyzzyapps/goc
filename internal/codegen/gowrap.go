@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"goc/internal/parser"
+	"goc/internal/pewrite"
 )
 
 // goRuntimeWrappers maps Plan 9 wrapper symbol names (without leading ·)
@@ -35,6 +36,10 @@ var goRuntimeWrappers = map[string]string{
 	"gocrt_sprintf_v":  "func gocrt_sprintf_v(dst, fmt, nargs, argsPtr int64) int64 { return gocrt.SprintfV(dst, fmt, nargs, argsPtr) }",
 	"gocrt_snprintf_v": "func gocrt_snprintf_v(dst, n, fmt, nargs, argsPtr int64) int64 { return gocrt.SnprintfV(dst, n, fmt, nargs, argsPtr) }",
 	"gocrt_fprintf_v":  "func gocrt_fprintf_v(fp, fmt, nargs, argsPtr int64) int64 { return gocrt.FprintfV(fp, fmt, nargs, argsPtr) }",
+	"gocrt_vprintf":    "func gocrt_vprintf(fmt, ap int64) int64 { return gocrt.Vprintf(fmt, ap) }",
+	"gocrt_vsprintf":   "func gocrt_vsprintf(dst, fmt, ap int64) int64 { return gocrt.Vsprintf(dst, fmt, ap) }",
+	"gocrt_vsnprintf":  "func gocrt_vsnprintf(dst, n, fmt, ap int64) int64 { return gocrt.Vsnprintf(dst, n, fmt, ap) }",
+	"gocrt_vfprintf":   "func gocrt_vfprintf(fp, fmt, ap int64) int64 { return gocrt.Vfprintf(fp, fmt, ap) }",
 	"gocrt_sscanf_v":   "func gocrt_sscanf_v(s, fmt, nargs, argsPtr int64) int64 { return gocrt.SscanfV(s, fmt, nargs, argsPtr) }",
 	"gocrt_fscanf_v":   "func gocrt_fscanf_v(fp, fmt, nargs, argsPtr int64) int64 { return gocrt.FscanfV(fp, fmt, nargs, argsPtr) }",
 	"gocrt_scanf_v":    "func gocrt_scanf_v(fmt, nargs, argsPtr int64) int64 { return gocrt.ScanfV(fmt, nargs, argsPtr) }",
@@ -90,6 +95,7 @@ var goRuntimeWrappers = map[string]string{
 	"gocrt_fmin":     "func gocrt_fmin(x, y float64) float64 { return gocrt.Fmin(x, y) }",
 	"gocrt_copysign": "func gocrt_copysign(x, y float64) float64 { return gocrt.Copysign(x, y) }",
 	"gocrt_ldexp":    "func gocrt_ldexp(x float64, e int64) float64 { return gocrt.Ldexp(x, e) }",
+	"gocrt_frexp":    "func gocrt_frexp(x float64, expPtr int64) float64 { return gocrt.Frexp(x, expPtr) }",
 	"gocrt_isnan":    "func gocrt_isnan(x float64) int64 { return gocrt.Isnan(x) }",
 	"gocrt_isinf":    "func gocrt_isinf(x float64) int64 { return gocrt.Isinf(x) }",
 	"gocrt_isfinite": "func gocrt_isfinite(x float64) int64 { return gocrt.Isfinite(x) }",
@@ -115,9 +121,11 @@ var goRuntimeWrappers = map[string]string{
 	"gocrt_strerror":   "func gocrt_strerror(n int64) int64 { return gocrt.Strerror(n) }",
 
 	// Wide strings
-	"gocrt_wcslen": "func gocrt_wcslen(s int64) int64 { return gocrt.Wcslen(s) }",
-	"gocrt_wcscmp": "func gocrt_wcscmp(a, b int64) int64 { return gocrt.Wcscmp(a, b) }",
-	"gocrt_wcscpy": "func gocrt_wcscpy(dst, src int64) int64 { return gocrt.Wcscpy(dst, src) }",
+	"gocrt_wcslen":  "func gocrt_wcslen(s int64) int64 { return gocrt.Wcslen(s) }",
+	"gocrt_wcscmp":  "func gocrt_wcscmp(a, b int64) int64 { return gocrt.Wcscmp(a, b) }",
+	"gocrt_wcscpy":  "func gocrt_wcscpy(dst, src int64) int64 { return gocrt.Wcscpy(dst, src) }",
+	"gocrt_wcsncpy": "func gocrt_wcsncpy(dst, src, n int64) int64 { return gocrt.Wcsncpy(dst, src, n) }",
+	"gocrt_wcscat":  "func gocrt_wcscat(dst, src int64) int64 { return gocrt.Wcscat(dst, src) }",
 
 	// Number conversions
 	"gocrt_atoi":      "func gocrt_atoi(s int64) int64 { return gocrt.Atoi(s) }",
@@ -142,6 +150,8 @@ var goRuntimeWrappers = map[string]string{
 
 	// Time
 	"gocrt_time":      "func gocrt_time(t int64) int64 { return gocrt.Time(t) }",
+	"gocrt_clock":     "func gocrt_clock() int64 { return gocrt.Clock() }",
+	"gocrt_difftime":  "func gocrt_difftime(t1, t0 int64) float64 { return gocrt.Difftime(t1, t0) }",
 	"gocrt_localtime": "func gocrt_localtime(t int64) int64 { return gocrt.Localtime(t) }",
 	"gocrt_gmtime":    "func gocrt_gmtime(t int64) int64 { return gocrt.Gmtime(t) }",
 	"gocrt_mktime":    "func gocrt_mktime(tm int64) int64 { return gocrt.Mktime(tm) }",
@@ -186,10 +196,34 @@ var goRuntimeWrappers = map[string]string{
 	"gocrt_ioctl":  "func gocrt_ioctl(fd, req, arg int64) int64 { return gocrt.Ioctl(fd, req, arg) }",
 }
 
+// CallbackFunc describes a C function compiled with a Plan 9 __gocc_addr_<name>
+// address-getter helper for automatic dynamic DLL callback registration.
+type CallbackFunc struct {
+	Name  string
+	NArgs int
+}
+
+func isCallbackEligible(fd *parser.FunctionDecl) bool {
+	if len(fd.Params) > 6 || fd.IsVariadic {
+		return false
+	}
+	if needsSret(fd.Type) || isInt128Type(fd.Type) || isComplexType(fd.Type) || isFloatType(fd.Type) {
+		return false
+	}
+	for _, p := range fd.Params {
+		if (isStructValType(p.Type) && p.Type.Size > 8) || isInt128Type(p.Type) || isComplexType(p.Type) || isFloatType(p.Type) {
+			return false
+		}
+	}
+	return true
+}
+
 // GoCodegen is the common interface implemented by Plan 9 assembly generators
 // (amd64 Generator and arm64 ARM64Generator) for Go bridge generation.
 type GoCodegen interface {
 	UsedRuntimeFuncs() map[string]bool
+	UsedExternFuncs() map[string]bool
+	CallbackFuncs() []CallbackFunc
 	Constructors() []string
 	GetMainSymbol() string
 }
@@ -202,6 +236,13 @@ func (g *Generator) GetMainSymbol() string { return g.MainSymbol }
 // pkgName == "main" and the C program defines main) provides a Go func main()
 // entry point passing os.Args as C argc/argv and exiting with C main's status.
 func GenerateGoBridge(g GoCodegen, prog *parser.Program, pkgName string) string {
+	return GenerateGoBridgeWithLibs(g, prog, pkgName, nil)
+}
+
+// GenerateGoBridgeWithLibs is like GenerateGoBridge, and additionally emits
+// pure-Go (CGO_ENABLED=0) dynamic DLL FFI wrappers and automatic Win64 callback
+// registrations for referenced external Windows / -l <dll> symbols.
+func GenerateGoBridgeWithLibs(g GoCodegen, prog *parser.Program, pkgName string, linkLibs []string) string {
 	if pkgName == "" {
 		pkgName = "main"
 	}
@@ -215,13 +256,101 @@ func GenerateGoBridge(g GoCodegen, prog *parser.Program, pkgName string) string 
 	sort.Strings(syms)
 
 	var mainFn *parser.FunctionDecl
+	externDecls := make(map[string]*parser.FunctionDecl)
 	if prog != nil {
 		for _, d := range prog.Decls {
-			if fd, ok := d.(*parser.FunctionDecl); ok && fd.Name == "main" && fd.Body != nil && !fd.IsExtern {
+			fd, ok := d.(*parser.FunctionDecl)
+			if !ok {
+				continue
+			}
+			if fd.Name == "main" && fd.Body != nil && !fd.IsExtern {
 				mainFn = fd
+			}
+			if fd.Body == nil && fd.Name != "" {
+				prev := externDecls[fd.Name]
+				if prev == nil || len(fd.Params) > len(prev.Params) || (fd.IsVariadic && !prev.IsVariadic) {
+					externDecls[fd.Name] = fd
+				}
 			}
 		}
 	}
+
+	// Normalize user-provided -l DLL names (skip standard C/math libs handled by gocrt).
+	var userDLLs []string
+	seenDLL := make(map[string]bool)
+	for _, lib := range linkLibs {
+		l := strings.ToLower(lib)
+		if l == "" || l == "c" || l == "m" || l == "msvcrt" {
+			continue
+		}
+		if !strings.HasSuffix(l, ".dll") {
+			lib += ".dll"
+		}
+		kl := strings.ToLower(lib)
+		if !seenDLL[kl] {
+			seenDLL[kl] = true
+			userDLLs = append(userDLLs, lib)
+		}
+	}
+
+	// Build pure-Go dynamic DLL wrappers for referenced external C symbols.
+	var extNames []string
+	for k := range g.UsedExternFuncs() {
+		if _, isRt := runtimeFuncs[k]; isRt {
+			continue
+		}
+		if _, isWrap := goRuntimeWrappers[k]; isWrap {
+			continue
+		}
+		extNames = append(extNames, k)
+	}
+	sort.Strings(extNames)
+
+	var extWrappers []string
+	needStructPin := false
+	needMath := false
+	for _, sym := range extNames {
+		known := pewrite.KnownImportDLL(sym)
+		var dlls []string
+		switch {
+		case known != "" && known != "msvcrt.dll":
+			if known == "libraylib.dll" && len(userDLLs) > 0 {
+				dlls = append([]string(nil), userDLLs...)
+				found := false
+				for _, d := range dlls {
+					if strings.EqualFold(d, known) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					dlls = append(dlls, known)
+				}
+			} else {
+				dlls = []string{known}
+			}
+		case len(userDLLs) > 0:
+			dlls = userDLLs
+		case known != "":
+			dlls = []string{known}
+		default:
+			continue
+		}
+		code, pin, useMath := buildExternalDLLWrapper(sym, externDecls[sym], dlls)
+		if pin {
+			needStructPin = true
+		}
+		if useMath {
+			needMath = true
+		}
+		extWrappers = append(extWrappers, code)
+	}
+
+	var cbFuncs []CallbackFunc
+	if len(extWrappers) > 0 {
+		cbFuncs = g.CallbackFuncs()
+	}
+
 	hasCtors := len(g.Constructors()) > 0
 	emitMain := pkgName == "main" && mainFn != nil
 	needArgv := emitMain && len(mainFn.Params) >= 2
@@ -232,13 +361,16 @@ func GenerateGoBridge(g GoCodegen, prog *parser.Program, pkgName string) string 
 	fmt.Fprintf(&b, "package %s\n\n", pkgName)
 
 	var imports []string
+	if needMath {
+		imports = append(imports, `"math"`)
+	}
 	if needOS {
 		imports = append(imports, `"os"`)
 	}
-	if needArgv {
+	if needArgv || needStructPin {
 		imports = append(imports, `"runtime"`, `"unsafe"`)
 	}
-	if len(syms) > 0 || emitMain {
+	if len(syms) > 0 || emitMain || len(extWrappers) > 0 || len(cbFuncs) > 0 {
 		imports = append(imports, `"goc/runtime/gocrt"`)
 	}
 	if len(imports) > 0 {
@@ -254,6 +386,25 @@ func GenerateGoBridge(g GoCodegen, prog *parser.Program, pkgName string) string 
 		b.WriteByte('\n')
 	}
 	if len(syms) > 0 {
+		b.WriteByte('\n')
+	}
+
+	if len(cbFuncs) > 0 {
+		for _, cb := range cbFuncs {
+			fmt.Fprintf(&b, "func __gocc_addr_%s() int64\n", cb.Name)
+		}
+		b.WriteString("\nfunc init() {\n")
+		for _, cb := range cbFuncs {
+			fmt.Fprintf(&b, "\tgocrt.RegisterCFunc(__gocc_addr_%s(), %d)\n", cb.Name, cb.NArgs)
+		}
+		b.WriteString("}\n\n")
+	}
+
+	if len(extWrappers) > 0 {
+		for _, w := range extWrappers {
+			b.WriteString(w)
+			b.WriteByte('\n')
+		}
 		b.WriteByte('\n')
 	}
 
@@ -412,4 +563,179 @@ func exportGoName(name string) string {
 		return name
 	}
 	return "C_" + name
+}
+
+func formatDLLSliceLit(dlls []string) string {
+	quoted := make([]string, len(dlls))
+	for i, d := range dlls {
+		quoted[i] = fmt.Sprintf("%q", d)
+	}
+	return "[]string{" + strings.Join(quoted, ", ") + "}"
+}
+
+func formatDLLReturn(retTS parser.TypeSpec, expr string) (retSig, retStmt string, needMath bool) {
+	if needsSret(retTS) || (retTS.Base == "void" && retTS.Pointers == 0) {
+		return "", expr, false
+	}
+	if isFloatType(retTS) {
+		if retTS.Size == 4 {
+			return " float64", fmt.Sprintf("return float64(math.Float32frombits(uint32(%s)))", expr), true
+		}
+		return " float64", fmt.Sprintf("return math.Float64frombits(uint64(%s))", expr), true
+	}
+	if retTS.Pointers == 0 && !isStructValType(retTS) && retTS.ArrayLen == 0 {
+		if retTS.IsBool {
+			return " int64", fmt.Sprintf("if %s != 0 { return 1 }; return 0", expr), false
+		}
+		switch retTS.Size {
+		case 1:
+			if retTS.IsUnsigned {
+				return " int64", fmt.Sprintf("return int64(uint8(%s))", expr), false
+			}
+			return " int64", fmt.Sprintf("return int64(int8(%s))", expr), false
+		case 2:
+			if retTS.IsUnsigned {
+				return " int64", fmt.Sprintf("return int64(uint16(%s))", expr), false
+			}
+			return " int64", fmt.Sprintf("return int64(int16(%s))", expr), false
+		case 4:
+			if retTS.IsUnsigned {
+				return " int64", fmt.Sprintf("return int64(uint32(%s))", expr), false
+			}
+			return " int64", fmt.Sprintf("return int64(int32(%s))", expr), false
+		}
+	}
+	return " int64", fmt.Sprintf("return %s", expr), false
+}
+
+func buildExternalDLLWrapper(sym string, fd *parser.FunctionDecl, dlls []string) (code string, needPin, needMath bool) {
+	var retTS parser.TypeSpec
+	if fd != nil {
+		retTS = fd.Type
+	} else {
+		retTS = parser.TypeSpec{Base: "long", Size: 8}
+	}
+
+	// Special Win32 struct-embedded callback wrappers.
+	if sym == "RegisterClassExA" || sym == "RegisterClassA" {
+		helper := "gocrt.DLLCallRegisterClassExA"
+		if sym == "RegisterClassA" {
+			helper = "gocrt.DLLCallRegisterClassA"
+		}
+		retSig, retStmt, rm := formatDLLReturn(retTS, helper+"(a0)")
+		return fmt.Sprintf("func %s(a0 int64)%s { %s }", sym, retSig, retStmt), false, rm
+	}
+
+	dllLit := formatDLLSliceLit(dlls)
+	var params []parser.ParamDecl
+	if fd != nil {
+		params = fd.Params
+		if len(params) == 1 && params[0].Type.Base == "void" && params[0].Type.Pointers == 0 {
+			params = nil
+		}
+	}
+
+	if fd != nil && fd.IsVariadic {
+		var goParams []string
+		var fixedExprs []string
+		for i, p := range params {
+			pname := fmt.Sprintf("a%d", i)
+			if isFloatType(p.Type) {
+				needMath = true
+				goParams = append(goParams, pname+" float64")
+				if p.Type.Size == 4 {
+					fixedExprs = append(fixedExprs, fmt.Sprintf("int64(math.Float32bits(float32(%s)))", pname))
+				} else {
+					fixedExprs = append(fixedExprs, fmt.Sprintf("int64(math.Float64bits(%s))", pname))
+				}
+			} else {
+				goParams = append(goParams, pname+" int64")
+				fixedExprs = append(fixedExprs, pname)
+			}
+		}
+		goParams = append(goParams, "nargs int64", "argsPtr int64")
+		callExpr := fmt.Sprintf("gocrt.DLLCallVariadic(%s, %q, []int64{%s}, nargs, argsPtr)",
+			dllLit, sym, strings.Join(fixedExprs, ", "))
+		retSig, retStmt, rm := formatDLLReturn(retTS, callExpr)
+		needMath = needMath || rm
+		return fmt.Sprintf("func %s(%s)%s { %s }", sym, strings.Join(goParams, ", "), retSig, retStmt), false, needMath
+	}
+
+	var goParams []string
+	var callArgs []string
+	var setupLines []string
+	var keepLines []string
+	if needsSret(retTS) {
+		goParams = append(goParams, "sret int64")
+		callArgs = append(callArgs, "sret")
+	}
+	for i, p := range params {
+		if isStructValType(p.Type) && p.Type.Size > 8 {
+			needPin = true
+			slots := alignUp(p.Type.Size, 8) / 8
+			var slotNames []string
+			for s := 0; s < slots; s++ {
+				sn := fmt.Sprintf("a%d_%d", i, s)
+				goParams = append(goParams, sn+" int64")
+				slotNames = append(slotNames, sn)
+			}
+			sname := fmt.Sprintf("s%d", i)
+			setupLines = append(setupLines, fmt.Sprintf("\t%s := []int64{%s}", sname, strings.Join(slotNames, ", ")))
+			setupLines = append(setupLines, fmt.Sprintf("\tpin.Pin(&%s[0])", sname))
+			callArgs = append(callArgs, fmt.Sprintf("int64(uintptr(unsafe.Pointer(&%s[0])))", sname))
+			keepLines = append(keepLines, fmt.Sprintf("\truntime.KeepAlive(%s)", sname))
+		} else if isFloatType(p.Type) {
+			needMath = true
+			pname := fmt.Sprintf("a%d", i)
+			goParams = append(goParams, pname+" float64")
+			if p.Type.Size == 4 {
+				callArgs = append(callArgs, fmt.Sprintf("int64(math.Float32bits(float32(%s)))", pname))
+			} else {
+				callArgs = append(callArgs, fmt.Sprintf("int64(math.Float64bits(%s))", pname))
+			}
+		} else {
+			pname := fmt.Sprintf("a%d", i)
+			goParams = append(goParams, pname+" int64")
+			callArgs = append(callArgs, pname)
+		}
+	}
+
+	var callExpr string
+	if len(callArgs) == 0 {
+		callExpr = fmt.Sprintf("gocrt.DLLCall(%s, %q)", dllLit, sym)
+	} else {
+		callExpr = fmt.Sprintf("gocrt.DLLCall(%s, %q, %s)", dllLit, sym, strings.Join(callArgs, ", "))
+	}
+
+	if !needPin {
+		retSig, retStmt, rm := formatDLLReturn(retTS, callExpr)
+		needMath = needMath || rm
+		return fmt.Sprintf("func %s(%s)%s { %s }", sym, strings.Join(goParams, ", "), retSig, retStmt), false, needMath
+	}
+
+	retSig, retStmt, rm := formatDLLReturn(retTS, "r")
+	needMath = needMath || rm
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "func %s(%s)%s {\n", sym, strings.Join(goParams, ", "), retSig)
+	sb.WriteString("\tvar pin runtime.Pinner\n\tdefer pin.Unpin()\n")
+	for _, l := range setupLines {
+		sb.WriteString(l)
+		sb.WriteByte('\n')
+	}
+	if retSig == "" {
+		fmt.Fprintf(&sb, "\t%s\n", callExpr)
+		for _, l := range keepLines {
+			sb.WriteString(l)
+			sb.WriteByte('\n')
+		}
+	} else {
+		fmt.Fprintf(&sb, "\tr := %s\n", callExpr)
+		for _, l := range keepLines {
+			sb.WriteString(l)
+			sb.WriteByte('\n')
+		}
+		fmt.Fprintf(&sb, "\t%s\n", retStmt)
+	}
+	sb.WriteString("}")
+	return sb.String(), true, needMath
 }

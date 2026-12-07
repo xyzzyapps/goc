@@ -3,6 +3,8 @@
 #define TIME_H
 
 typedef long time_t;
+typedef long clock_t;
+#define CLOCKS_PER_SEC 1000
 
 struct tm {
     int tm_sec;
@@ -17,6 +19,8 @@ struct tm {
 };
 
 extern time_t time(time_t *t);
+extern clock_t clock(void);
+extern double difftime(time_t t1, time_t t0);
 extern struct tm *localtime(const time_t *t);
 extern struct tm *gmtime(const time_t *t);
 extern time_t mktime(struct tm *tm);

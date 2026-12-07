@@ -17,15 +17,20 @@ func TestSQLiteDLL(t *testing.T) {
 		t.Skip("libsqlite3-0.dll / sqlite3.dll not installed")
 	}
 	src := filepath.Join(harness.FindRepoRoot(), "tests", "libs", "sqlite", "sqlite_e2e.c")
-	res := harness.CompileAndRun(t, harness.Options{
-		Backend:    harness.BackendNative,
-		Sources:    []string{src},
-		LinkLibs:   []string{trimDLLExt(name)},
-		ExtraFlags: []string{"-subsystem", "console"},
-		Env:        withPathPrepend(dir),
-	})
 	want := "sqlite_e2e: PASS\n"
-	harness.CheckResult(t, res, 0, &want, "")
+	for _, backend := range harness.AllBackends() {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			res := harness.CompileAndRun(t, harness.Options{
+				Backend:    backend,
+				Sources:    []string{src},
+				LinkLibs:   []string{trimDLLExt(name)},
+				ExtraFlags: []string{"-subsystem", "console"},
+				Env:        withPathPrepend(dir),
+			})
+			harness.CheckResult(t, res, 0, &want, "")
+		})
+	}
 }
 
 // TestSQLiteAmalgamationSource compiles the vendored 250K-LOC sqlite3.c amalgamation

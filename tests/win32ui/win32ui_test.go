@@ -32,14 +32,19 @@ func TestWin32UI(t *testing.T) {
 		name := name
 		cPath := filepath.Join(casesDir, name)
 		t.Run(strings.TrimSuffix(name, ".c"), func(t *testing.T) {
-			// Force console subsystem so headless CI captures stdout cleanly
-			// even when CreateWindowExA is imported.
-			res := harness.CompileAndRun(t, harness.Options{
-				Backend:    harness.BackendNative,
-				Sources:    []string{cPath},
-				ExtraFlags: []string{"-subsystem", "console"},
-			})
-			harness.CheckResult(t, res, 0, nil, "")
+			for _, backend := range harness.AllBackends() {
+				backend := backend
+				t.Run(string(backend), func(t *testing.T) {
+					// Force console subsystem so headless CI captures stdout cleanly
+					// even when CreateWindowExA is imported.
+					res := harness.CompileAndRun(t, harness.Options{
+						Backend:    backend,
+						Sources:    []string{cPath},
+						ExtraFlags: []string{"-subsystem", "console"},
+					})
+					harness.CheckResult(t, res, 0, nil, "")
+				})
+			}
 		})
 	}
 }

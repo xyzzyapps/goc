@@ -48,10 +48,14 @@ var runtimeFuncs = map[string]string{
 	"__builtin_puts":    "·gocrt_puts",
 
 	// stdio
-	"printf":   "·gocrt_printf_v",
-	"sprintf":  "·gocrt_sprintf_v",
-	"snprintf": "·gocrt_snprintf_v",
-	"fprintf":  "·gocrt_fprintf_v",
+	"printf":    "·gocrt_printf_v",
+	"sprintf":   "·gocrt_sprintf_v",
+	"snprintf":  "·gocrt_snprintf_v",
+	"fprintf":   "·gocrt_fprintf_v",
+	"vprintf":   "·gocrt_vprintf",
+	"vsprintf":  "·gocrt_vsprintf",
+	"vsnprintf": "·gocrt_vsnprintf",
+	"vfprintf":  "·gocrt_vfprintf",
 	"sscanf":   "·gocrt_sscanf_v",
 	"fscanf":   "·gocrt_fscanf_v",
 	"scanf":    "·gocrt_scanf_v",
@@ -109,6 +113,7 @@ var runtimeFuncs = map[string]string{
 	"fmin":     "·gocrt_fmin",
 	"copysign": "·gocrt_copysign",
 	"ldexp":    "·gocrt_ldexp",
+	"frexp":    "·gocrt_frexp",
 	"isnan":    "·gocrt_isnan",
 	"isinf":    "·gocrt_isinf",
 	"isfinite": "·gocrt_isfinite",
@@ -135,9 +140,11 @@ var runtimeFuncs = map[string]string{
 	"memchr":     "·gocrt_memchr",
 
 	// Wide strings (UTF-16 wchar_t)
-	"wcslen": "·gocrt_wcslen",
-	"wcscmp": "·gocrt_wcscmp",
-	"wcscpy": "·gocrt_wcscpy",
+	"wcslen":  "·gocrt_wcslen",
+	"wcscmp":  "·gocrt_wcscmp",
+	"wcscpy":  "·gocrt_wcscpy",
+	"wcsncpy": "·gocrt_wcsncpy",
+	"wcscat":  "·gocrt_wcscat",
 
 	// Number conversion
 	"atoi":      "·gocrt_atoi",
@@ -162,6 +169,8 @@ var runtimeFuncs = map[string]string{
 
 	// Time
 	"time":      "·gocrt_time",
+	"clock":     "·gocrt_clock",
+	"difftime":  "·gocrt_difftime",
 	"localtime": "·gocrt_localtime",
 	"gmtime":    "·gocrt_gmtime",
 	"mktime":    "·gocrt_mktime",
@@ -229,6 +238,10 @@ func (g *Generator) registerBuiltinRuntimeSigs() {
 	}
 	g.funcTypes["ldexp"] = dbl
 	g.funcParams["ldexp"] = []parser.TypeSpec{dbl, i32}
+	g.funcTypes["frexp"] = dbl
+	g.funcParams["frexp"] = []parser.TypeSpec{dbl, vptr}
+	g.funcTypes["difftime"] = dbl
+	g.funcParams["difftime"] = []parser.TypeSpec{i64, i64}
 	for _, name := range []string{"isnan", "isinf", "isfinite"} {
 		g.funcTypes[name] = i32
 		g.funcParams[name] = []parser.TypeSpec{dbl}
@@ -243,22 +256,25 @@ func (g *Generator) registerBuiltinRuntimeSigs() {
 	for _, name := range []string{
 		"malloc", "calloc", "realloc", "strdup", "strndup", "strchr", "strrchr",
 		"strstr", "strtok", "strpbrk", "memchr", "memcpy", "memmove", "memset",
-		"strcpy", "strncpy", "strcat", "strncat", "wcscpy", "strerror", "getenv",
-		"fopen", "fgets", "bsearch", "localtime", "gmtime", "asctime", "ctime",
-		"mmap", "__errno_location",
+		"strcpy", "strncpy", "strcat", "strncat", "wcscpy", "wcsncpy", "wcscat",
+		"strerror", "getenv", "fopen", "fgets", "bsearch", "localtime", "gmtime",
+		"asctime", "ctime", "mmap", "__errno_location",
+		"__builtin_memcpy", "__builtin_memmove", "__builtin_memset",
+		"__builtin_strcpy", "__builtin_strncpy", "__builtin_strcat", "__builtin_strchr",
 	} {
 		g.funcTypes[name] = vptr
 	}
 	for _, name := range []string{
 		"free", "exit", "abort", "qsort", "srand", "clearerr", "rewind", "perror",
-		"print_int", "print_str", "print_hex",
+		"print_int", "print_str", "print_hex", "__builtin_exit", "__builtin_abort",
 	} {
 		g.funcTypes[name] = voidT
 	}
 	for _, name := range []string{
 		"strlen", "strnlen", "strspn", "strcspn", "wcslen", "atol", "atoll",
 		"strtol", "strtoul", "strtoll", "strtoull", "strtoimax", "strtoumax",
-		"labs", "llabs", "imaxabs", "time", "mktime", "ftell", "fread", "fwrite",
+		"labs", "llabs", "imaxabs", "time", "clock", "mktime", "ftell", "fread", "fwrite",
+		"__builtin_strlen", "__builtin_labs", "__builtin_llabs",
 	} {
 		g.funcTypes[name] = i64
 	}
@@ -328,6 +344,82 @@ func (g *Generator) genVariadicRuntimeCall(name string, args []parser.Expr) bool
 	g.emit("\tCALL %s(SB)", spec.sym)
 	retOff := (spec.fixedN + 2) * 8
 	g.emit("\tMOVQ %d(SP), AX", retOff)
+
+	if len(varArgs) > 0 {
+		g.freeTempN(len(varArgs))
+	}
+	g.freeTempN(len(fixedTemps))
+	return true
+}
+
+// genExternalVariadicCall packs variadic arguments for an external (non-gocrt,
+// non-C-defined) variadic function such as curl_easy_setopt into (fixed..., nargs, argsPtr)
+// so a generated Go DLL FFI wrapper can unpack and forward them dynamically.
+func (g *Generator) genExternalVariadicCall(name string, args []parser.Expr) bool {
+	if _, isRt := runtimeFuncs[name]; isRt {
+		return false
+	}
+	paramSpecs := g.funcParams[name]
+	fixedN := len(paramSpecs)
+	if len(args) < fixedN {
+		fixedN = len(args)
+	}
+	fixedArgs := args[:fixedN]
+	varArgs := args[fixedN:]
+
+	fixedTemps := make([]int, len(fixedArgs))
+	for i, a := range fixedArgs {
+		if i < len(paramSpecs) && isFloatType(paramSpecs[i]) {
+			g.genExprAsFloat(a)
+			t := g.allocTemp()
+			g.emit("\tMOVSD X0, %d(SP)", t)
+			fixedTemps[i] = t
+		} else {
+			g.genExprAsInt(a)
+			t := g.allocTemp()
+			g.emit("\tMOVQ AX, %d(SP)", t)
+			fixedTemps[i] = t
+		}
+	}
+
+	varBase := 0
+	if len(varArgs) > 0 {
+		varBase = g.allocTempN(len(varArgs))
+		for i, a := range varArgs {
+			ts := g.resolveType(a)
+			if isFloatType(ts) {
+				g.genExprAsFloat(a)
+				g.emit("\tMOVSD X0, %d(SP)", varBase+i*8)
+			} else {
+				g.genExprAsInt(a)
+				g.emit("\tMOVQ AX, %d(SP)", varBase+i*8)
+			}
+		}
+	}
+
+	for i, t := range fixedTemps {
+		g.emit("\tMOVQ %d(SP), AX", t)
+		g.emit("\tMOVQ AX, %d(SP)", i*8)
+	}
+	g.emit("\tMOVQ $%d, %d(SP)", len(varArgs), fixedN*8)
+	if len(varArgs) > 0 {
+		g.emit("\tLEAQ %d(SP), AX", varBase)
+		g.emit("\tMOVQ AX, %d(SP)", (fixedN+1)*8)
+	} else {
+		g.emit("\tMOVQ $0, %d(SP)", (fixedN+1)*8)
+	}
+
+	g.usedExterns[name] = true
+	g.emit("\tCALL ·%s(SB)", g.exportName(name))
+	retOff := (fixedN + 2) * 8
+	retTS, hasRet := g.funcTypes[name]
+	if !hasRet || !(retTS.Base == "void" && retTS.Pointers == 0) {
+		if hasRet && isFloatType(retTS) {
+			g.emit("\tMOVSD %d(SP), X0", retOff)
+		} else {
+			g.emit("\tMOVQ %d(SP), AX", retOff)
+		}
+	}
 
 	if len(varArgs) > 0 {
 		g.freeTempN(len(varArgs))
@@ -1447,25 +1539,36 @@ func (g *Generator) genGlobal(d *parser.GlobalDecl) {
 	g.emitGlobalSymbolInline(name, ts, d.Init, d.Align)
 }
 
-func (g *Generator) emitGlobalSymbol(sym string, ts parser.TypeSpec, init parser.Expr) {
+func (g *Generator) computeGlobalSize(ts parser.TypeSpec, init parser.Expr, align int) int {
 	sz := ts.Size
-	if sz < 8 {
-		sz = 8
+	if ts.ArrayLen <= 0 && init != nil {
+		if se, ok := init.(*parser.StringExpr); ok && ts.Base == "char" && ts.Pointers == 0 {
+			if len(se.Value)+1 > sz {
+				sz = len(se.Value) + 1
+			}
+		} else if we, ok := init.(*parser.WideStringExpr); ok && ts.Pointers == 0 {
+			bs := encodeWideString(we.Value, we.CharSize)
+			if len(bs) > sz {
+				sz = len(bs)
+			}
+		} else if il, ok := init.(*parser.InitListExpr); ok && ts.ElemSize > 0 {
+			maxIdx := 0
+			pos := 0
+			for i := range il.Items {
+				ei := pos
+				if i < len(il.Designators) && il.Designators[i].HasIndex {
+					ei = il.Designators[i].Index
+				}
+				if ei+1 > maxIdx {
+					maxIdx = ei + 1
+				}
+				pos = ei + 1
+			}
+			if maxIdx*ts.ElemSize > sz {
+				sz = maxIdx * ts.ElemSize
+			}
+		}
 	}
-	if ts.Align > 0 {
-		sz = alignUp(sz, ts.Align)
-	}
-	sz = alignUp(sz, 8)
-	g.emitData("GLOBL ·%s(SB), NOPTR, $%d", sym, sz)
-	if init != nil {
-		g.emitGlobalInit(sym, 0, ts, init, true)
-	} else {
-		g.emitData("DATA ·%s+0(SB)/8, $0", sym)
-	}
-}
-
-func (g *Generator) emitGlobalSymbolInline(sym string, ts parser.TypeSpec, init parser.Expr, align int) {
-	sz := ts.Size
 	if sz < 8 {
 		sz = 8
 	}
@@ -1475,21 +1578,84 @@ func (g *Generator) emitGlobalSymbolInline(sym string, ts parser.TypeSpec, init 
 	if align > 0 {
 		sz = alignUp(sz, align)
 	}
-	sz = alignUp(sz, 8)
+	return alignUp(sz, 8)
+}
+
+func (g *Generator) emitGlobalSymbol(sym string, ts parser.TypeSpec, init parser.Expr) {
+	sz := g.computeGlobalSize(ts, init, 0)
+	g.emitData("GLOBL ·%s(SB), NOPTR, $%d", sym, sz)
+	if init != nil {
+		g.emitGlobalBuffered(sym, sz, ts, init, true)
+	} else {
+		g.emitData("DATA ·%s+0(SB)/8, $0", sym)
+	}
+}
+
+func (g *Generator) emitGlobalSymbolInline(sym string, ts parser.TypeSpec, init parser.Expr, align int) {
+	sz := g.computeGlobalSize(ts, init, align)
 	g.emit("GLOBL ·%s(SB), NOPTR, $%d", sym, sz)
 	if init != nil {
-		g.emitGlobalInit(sym, 0, ts, init, false)
+		g.emitGlobalBuffered(sym, sz, ts, init, false)
 	} else {
 		g.emit("DATA ·%s+0(SB)/8, $0", sym)
 	}
 	g.emit("")
 }
 
-func (g *Generator) emitGlobalInit(sym string, baseOff int, ts parser.TypeSpec, init parser.Expr, toDataBuf bool) {
+func (g *Generator) emitGlobalBuffered(sym string, sz int, ts parser.TypeSpec, init parser.Expr, toDataBuf bool) {
 	emitFn := g.emit
 	if toDataBuf {
 		emitFn = g.emitData
 	}
+	buf := make([]byte, sz)
+	relocs := make(map[int]string)
+	g.fillGlobalData(0, ts, init, buf, relocs)
+
+	emitted := false
+	for off := 0; off < len(buf); {
+		if target, ok := relocs[off]; ok {
+			emitFn("DATA ·%s+%d(SB)/8, $%s(SB)", sym, off, target)
+			emitted = true
+			off += 8
+			continue
+		}
+		// Check if any relocation starts within the next 8 bytes.
+		nextReloc := len(buf)
+		for k := 1; k < 8 && off+k < len(buf); k++ {
+			if _, ok := relocs[off+k]; ok {
+				nextReloc = off + k
+				break
+			}
+		}
+		if off+8 <= len(buf) && nextReloc >= off+8 {
+			v := binary.LittleEndian.Uint64(buf[off : off+8])
+			if v != 0 {
+				emitFn("DATA ·%s+%d(SB)/8, $%#x", sym, off, v)
+				emitted = true
+			}
+			off += 8
+		} else {
+			if buf[off] != 0 {
+				emitFn("DATA ·%s+%d(SB)/1, $%d", sym, off, buf[off])
+				emitted = true
+			}
+			off++
+		}
+	}
+	if !emitted {
+		emitFn("DATA ·%s+0(SB)/8, $0", sym)
+	}
+}
+
+func clearRelocOverlap(relocs map[int]string, off, sz int) {
+	for roff := range relocs {
+		if roff < off+sz && roff+8 > off {
+			delete(relocs, roff)
+		}
+	}
+}
+
+func (g *Generator) fillGlobalData(baseOff int, ts parser.TypeSpec, init parser.Expr, buf []byte, relocs map[int]string) {
 	if init == nil {
 		return
 	}
@@ -1503,7 +1669,7 @@ func (g *Generator) emitGlobalInit(sym string, baseOff int, ts parser.TypeSpec, 
 			}
 			off := baseOff + posIdx*8
 			elemTS := parser.TypeSpec{Base: "int", Size: 8}
-			if ts.Base == "struct" || ts.Base == "union" {
+			if (ts.Base == "struct" || ts.Base == "union") && ts.Pointers == 0 && ts.ArrayLen == 0 {
 				fi := posIdx
 				if desig.Field != "" {
 					for k, f := range ts.Fields {
@@ -1524,53 +1690,84 @@ func (g *Generator) emitGlobalInit(sym string, baseOff int, ts parser.TypeSpec, 
 					ei = desig.Index
 				}
 				off = baseOff + ei*ts.ElemSize
-				elemTS = ts
-				elemTS.ArrayLen = 0
-				elemTS.Size = ts.ElemSize
-				if elemTS.Pointers > 0 {
-					elemTS.Pointers--
-				}
+				elemTS = ts.ArrayElemType()
 				posIdx = ei + 1
 			} else {
 				posIdx++
 			}
-			g.emitGlobalInit(sym, off, elemTS, item, toDataBuf)
+			g.fillGlobalData(off, elemTS, item, buf, relocs)
 		}
 		return
 
 	case *parser.StringExpr:
-		if ts.ArrayLen > 0 && ts.ElemSize == 1 {
-			for i := 0; i < len(x.Value) && i < ts.ArrayLen; i++ {
-				emitFn("DATA ·%s+%d(SB)/1, $%d", sym, baseOff+i, x.Value[i])
+		if ts.ArrayLen != 0 && ts.ElemSize == 1 {
+			maxLen := ts.Size
+			if maxLen <= 0 || maxLen > len(buf)-baseOff {
+				maxLen = len(buf) - baseOff
+			}
+			clearRelocOverlap(relocs, baseOff, maxLen)
+			for i := 0; i < len(x.Value) && i < maxLen && baseOff+i < len(buf); i++ {
+				buf[baseOff+i] = x.Value[i]
 			}
 			return
 		}
 		lbl := g.makeStringLabel(x.Value)
-		emitFn("DATA ·%s+%d(SB)/8, $·%s(SB)", sym, baseOff, lbl)
+		if baseOff+8 <= len(buf) {
+			clearRelocOverlap(relocs, baseOff, 8)
+			relocs[baseOff] = "·" + lbl
+		}
 		return
 
 	case *parser.WideStringExpr:
-		if ts.ArrayLen > 0 {
+		if ts.ArrayLen != 0 {
 			bs := encodeWideString(x.Value, x.CharSize)
-			for i := 0; i < len(bs) && i < ts.Size; i++ {
-				emitFn("DATA ·%s+%d(SB)/1, $%d", sym, baseOff+i, bs[i])
+			maxLen := ts.Size
+			if maxLen <= 0 || maxLen > len(buf)-baseOff {
+				maxLen = len(buf) - baseOff
+			}
+			clearRelocOverlap(relocs, baseOff, maxLen)
+			for i := 0; i < len(bs) && i < maxLen && baseOff+i < len(buf); i++ {
+				buf[baseOff+i] = bs[i]
 			}
 			return
 		}
 		lbl := g.makeWideStringLabel(x.Value, x.CharSize)
-		emitFn("DATA ·%s+%d(SB)/8, $·%s(SB)", sym, baseOff, lbl)
+		if baseOff+8 <= len(buf) {
+			clearRelocOverlap(relocs, baseOff, 8)
+			relocs[baseOff] = "·" + lbl
+		}
 		return
 
 	case *parser.UnaryExpr:
 		if x.Op == "&" {
 			if id, ok := x.Operand.(*parser.IdentExpr); ok {
-				emitFn("DATA ·%s+%d(SB)/8, $·%s(SB)", sym, baseOff, g.exportName(id.Name))
+				if baseOff+8 <= len(buf) {
+					clearRelocOverlap(relocs, baseOff, 8)
+					if !g.bodyFuncs[id.Name] {
+						if sym, isRt := runtimeFuncs[id.Name]; isRt {
+							g.markRuntime(sym)
+							relocs[baseOff] = sym
+							return
+						}
+					}
+					relocs[baseOff] = "·" + g.exportName(id.Name)
+				}
 				return
 			}
 		}
 	case *parser.IdentExpr:
-		if g.definedFuncs[x.Name] || g.globals[x.Name].ArrayLen != 0 {
-			emitFn("DATA ·%s+%d(SB)/8, $·%s(SB)", sym, baseOff, g.exportName(x.Name))
+		if g.bodyFuncs[x.Name] || g.definedFuncs[x.Name] || g.globals[x.Name].ArrayLen != 0 {
+			if baseOff+8 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 8)
+				if !g.bodyFuncs[x.Name] {
+					if sym, isRt := runtimeFuncs[x.Name]; isRt {
+						g.markRuntime(sym)
+						relocs[baseOff] = sym
+						return
+					}
+				}
+				relocs[baseOff] = "·" + g.exportName(x.Name)
+			}
 			return
 		}
 	}
@@ -1578,9 +1775,15 @@ func (g *Generator) emitGlobalInit(sym string, baseOff int, ts parser.TypeSpec, 
 	if isFloatType(ts) {
 		if fv, ok := evalConstGlobalFloat(init); ok {
 			if ts.Base == "float" {
-				emitFn("DATA ·%s+%d(SB)/4, $%#x", sym, baseOff, math.Float32bits(float32(fv)))
+				if baseOff+4 <= len(buf) {
+					clearRelocOverlap(relocs, baseOff, 4)
+					binary.LittleEndian.PutUint32(buf[baseOff:baseOff+4], math.Float32bits(float32(fv)))
+				}
 			} else {
-				emitFn("DATA ·%s+%d(SB)/8, $%#x", sym, baseOff, math.Float64bits(fv))
+				if baseOff+8 <= len(buf) {
+					clearRelocOverlap(relocs, baseOff, 8)
+					binary.LittleEndian.PutUint64(buf[baseOff:baseOff+8], math.Float64bits(fv))
+				}
 			}
 			return
 		}
@@ -1592,21 +1795,41 @@ func (g *Generator) emitGlobalInit(sym string, baseOff int, ts parser.TypeSpec, 
 			sz = 8
 		}
 		if sz == 16 && isInt128Type(ts) {
-			emitFn("DATA ·%s+%d(SB)/8, $%d", sym, baseOff, v)
-			if !ts.IsUnsigned && v < 0 {
-				emitFn("DATA ·%s+%d(SB)/8, $-1", sym, baseOff+8)
-			} else {
-				emitFn("DATA ·%s+%d(SB)/8, $0", sym, baseOff+8)
+			if baseOff+16 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 16)
+				binary.LittleEndian.PutUint64(buf[baseOff:baseOff+8], uint64(v))
+				if !ts.IsUnsigned && v < 0 {
+					binary.LittleEndian.PutUint64(buf[baseOff+8:baseOff+16], ^uint64(0))
+				} else {
+					binary.LittleEndian.PutUint64(buf[baseOff+8:baseOff+16], 0)
+				}
 			}
 			return
 		}
-		if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
-			sz = 8
+		switch sz {
+		case 1:
+			if baseOff+1 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 1)
+				buf[baseOff] = byte(v)
+			}
+		case 2:
+			if baseOff+2 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 2)
+				binary.LittleEndian.PutUint16(buf[baseOff:baseOff+2], uint16(v))
+			}
+		case 4:
+			if baseOff+4 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 4)
+				binary.LittleEndian.PutUint32(buf[baseOff:baseOff+4], uint32(v))
+			}
+		default:
+			if baseOff+8 <= len(buf) {
+				clearRelocOverlap(relocs, baseOff, 8)
+				binary.LittleEndian.PutUint64(buf[baseOff:baseOff+8], uint64(v))
+			}
 		}
-		emitFn("DATA ·%s+%d(SB)/%d, $%d", sym, baseOff, sz, v)
 		return
 	}
-	emitFn("DATA ·%s+%d(SB)/8, $0", sym, baseOff)
 }
 
 func evalConstGlobalInt(e parser.Expr) (int64, bool) {
