@@ -1154,3 +1154,19 @@ int f(int x) {
 		t.Fatalf("expected ctor=%v weak=%v", foundCtor, foundWeak)
 	}
 }
+
+func TestCaseLabelsRequireSwitch(t *testing.T) {
+	if _, errs := parse(`int main(void) { case 1: return 0; }`); len(errs) == 0 {
+		t.Fatal("expected error for case label outside switch")
+	}
+	if _, errs := parse(`int main(void) { default: return 0; }`); len(errs) == 0 {
+		t.Fatal("expected error for default label outside switch")
+	}
+	parseOK(t, `int main(void) { switch (1) { case 1: return 1; default: return 0; } }`)
+}
+
+func TestDuplicateDefaultLabel(t *testing.T) {
+	if _, errs := parse(`int main(void) { switch (1) { default: return 1; default: return 2; } }`); len(errs) == 0 {
+		t.Fatal("expected error for multiple default labels in one switch")
+	}
+}

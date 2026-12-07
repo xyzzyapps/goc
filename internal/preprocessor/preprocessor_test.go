@@ -289,3 +289,50 @@ func TestBaseFileFileNameAndHasBuiltin(t *testing.T) {
 		t.Fatalf("unexpected preprocessor output:\n%s", out)
 	}
 }
+
+func TestLineOriginsMapIncludes(t *testing.T) {
+	dir := t.TempDir()
+	header := filepath.Join(dir, "inc.h")
+	if err := os.WriteFile(header, []byte("int a;\nint b;"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p := New()
+	p.AddIncludeDir(dir)
+	out, err := p.ProcessString("int before;\n#include \"inc.h\"\nint after;\n", "main.c")
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	origins := p.LineOrigins()
+	if n := strings.Count(out, "\n"); len(origins) != n {
+		t.Fatalf("origins=%d output lines=%d\n%s", len(origins), n, out)
+	}
+	want := []LineOrigin{
+		{File: "main.c", Line: 1},
+		{File: header, Line: 1},
+		{File: header, Line: 2},
+		{File: "main.c", Line: 3},
+		{File: "main.c", Line: 4}, // trailing empty line
+	}
+	for i, w := range want {
+		if origins[i] != w {
+			t.Errorf("line %d origin = %+v, want %+v", i, origins[i], w)
+		}
+	}
+}
+
+func TestLineOriginsAlignedWithDirectives(t *testing.T) {
+	p := New()
+	out, err := p.ProcessString("#define X 1\nint a = X;\n#undef X\nint b;\n", "d.c")
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	origins := p.LineOrigins()
+	if n := strings.Count(out, "\n"); len(origins) != n {
+		t.Fatalf("origins=%d lines=%d\n%s", len(origins), n, out)
+	}
+	for i, o := range origins {
+		if o.File != "d.c" || o.Line != i+1 {
+			t.Errorf("origin %d = %+v, want d.c:%d", i, o, i+1)
+		}
+	}
+}

@@ -35,11 +35,18 @@ type ifState struct {
 	emitting     bool
 }
 
+// LineOrigin records where one line of preprocessed output came from.
+type LineOrigin struct {
+	File string
+	Line int
+}
+
 // Preprocessor holds state for preprocessing C source.
 type Preprocessor struct {
 	macros      map[string]macro
 	includeDirs []string
 	output      strings.Builder
+	lineMap     []LineOrigin
 	sourceDir        string
 	sourceName       string
 	baseFile         string
@@ -50,6 +57,12 @@ type Preprocessor struct {
 	counter          int
 	now              time.Time
 	RestrictIncludes bool // when true, disallow absolute paths and ".." in #include
+}
+
+// LineOrigins returns the origin of each line in the output of the last
+// Process / ProcessString call, indexed by zero-based output line number.
+func (p *Preprocessor) LineOrigins() []LineOrigin {
+	return p.lineMap
 }
 
 // New creates a Preprocessor with default object-like macros.
@@ -123,6 +136,7 @@ func (p *Preprocessor) Process(filename string) (string, error) {
 	p.baseFile = filename
 	p.lineNum = 0
 	p.output.Reset()
+	p.lineMap = nil
 	p.ifStack = nil
 	if err := p.processChunk(string(data)); err != nil {
 		return "", err
@@ -140,6 +154,7 @@ func (p *Preprocessor) ProcessString(source, sourceName string) (string, error) 
 	p.baseFile = sourceName
 	p.lineNum = 0
 	p.output.Reset()
+	p.lineMap = nil
 	p.ifStack = nil
 	if err := p.processChunk(source); err != nil {
 		return "", err
@@ -159,6 +174,13 @@ func (p *Preprocessor) emitting() bool {
 	return p.ifStack[len(p.ifStack)-1].emitting
 }
 
+// emitBlankLine writes an empty output line for a directive that produced no
+// tokens, keeping the line origin map aligned with the output.
+func (p *Preprocessor) emitBlankLine() {
+	p.output.WriteByte('\n')
+	p.lineMap = append(p.lineMap, LineOrigin{File: p.sourceName, Line: p.lineNum})
+}
+
 func (p *Preprocessor) processChunk(source string) error {
 	source = joinContinuations(source)
 	source = stripCommentsPreserveLines(source)
@@ -166,6 +188,7 @@ func (p *Preprocessor) processChunk(source string) error {
 	for idx := 0; idx < len(lines); idx++ {
 		line := lines[idx]
 		p.lineNum++
+		lineStart := p.lineNum
 		trimmed := strings.TrimLeft(line, " \t\r")
 		if strings.HasPrefix(trimmed, "#") {
 			if err := p.handleDirective(trimmed); err != nil {
@@ -201,6 +224,7 @@ func (p *Preprocessor) processChunk(source string) error {
 			}
 			p.output.WriteString(processed)
 			p.output.WriteByte('\n')
+			p.lineMap = append(p.lineMap, LineOrigin{File: p.sourceName, Line: lineStart})
 		}
 	}
 	return nil
@@ -332,7 +356,7 @@ func (p *Preprocessor) handleDirective(trimmed string) error {
 			p.handleDefine(arg)
 		}
 		if p.emitting() {
-			p.output.WriteByte('\n')
+			p.emitBlankLine()
 		}
 		return nil
 	case "undef":
@@ -343,7 +367,7 @@ func (p *Preprocessor) handleDirective(trimmed string) error {
 			}
 		}
 		if p.emitting() {
-			p.output.WriteByte('\n')
+			p.emitBlankLine()
 		}
 		return nil
 	case "ifdef":
@@ -404,7 +428,7 @@ func (p *Preprocessor) handleDirective(trimmed string) error {
 		return nil
 	default:
 		if p.emitting() {
-			p.output.WriteByte('\n')
+			p.emitBlankLine()
 		}
 		return nil
 	}

@@ -1,0 +1,33 @@
+name: Full Compat
+
+# Runs the complete upstream compatibility suites against gocc. These are
+# fetched on demand (network + several minutes), so the job is manual.
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Space separated suites to fetch"
+        required: false
+        default: "c-testsuite tcc llvm-suite gcc-torture musl-libc-test"
+
+jobs:
+  full-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Fetch compat suites
+        run: |
+          for s in ${{ github.event.inputs.suites }}; do
+            go run ./tests/harness/fetch "$s"
+          done
+
+      - name: Run full compat suites
+        env:
+          GOCC_FULL_COMPAT: "1"
+        run: go test -count=1 -timeout 90m ./tests/compat

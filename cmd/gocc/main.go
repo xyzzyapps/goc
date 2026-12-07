@@ -16,18 +16,26 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"goc/internal/ar"
 	"goc/internal/asmx64"
+	"goc/internal/bundle"
 	"goc/internal/codegen"
 	"goc/internal/elfwrite"
 	"goc/internal/lexer"
+	"goc/internal/optimize"
 	"goc/internal/parser"
 	"goc/internal/pewrite"
 	"goc/internal/preprocessor"
+	"goc/internal/sema"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
+
+// gocrtImportPath is the import path used by generated Go bridges in
+// one-command --go builds, where gocrt is vendored into the temporary module.
+const gocrtImportPath = "gocc_app/gocrt"
 
 type errorMsg struct {
 	File    string
@@ -35,6 +43,17 @@ type errorMsg struct {
 	Col     int
 	Message string
 	Source  string
+	Warning bool
+}
+
+// hasHardErrors reports whether errs contains any non-warning diagnostic.
+func hasHardErrors(errs []errorMsg) bool {
+	for _, e := range errs {
+		if !e.Warning {
+			return true
+		}
+	}
+	return false
 }
 
 var miniraySyms = map[string]bool{
@@ -85,6 +104,7 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	defer cleanupEmbeddedIncludes()
 	var (
 		inputPaths    []string
 		outputPath    string
@@ -103,6 +123,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		arMode        bool
 		linkLibs      []string
 		subsystem     string // "", "console", "gui"
+		debugInfo     bool
 	)
 
 	for i := 0; i < len(args); i++ {
@@ -166,6 +187,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case arg == "-c":
 			compileOnly = true
 			emitAsmOnly = false
+		case arg == "-g":
+			debugInfo = true
 		case arg == "-S":
 			emitAsmOnly = true
 			compileOnly = false
@@ -334,16 +357,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var allDecls []parser.Node
 	hasErrors := false
 	for tuIdx, inputPath := range cInputs {
-		src, err := readAndPreprocess(inputPath, stdin, includeDirs, defines, goCompat, stderr)
+		src, origins, err := readAndPreprocess(inputPath, stdin, includeDirs, defines, goCompat, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", inputPath, err)
 			hasErrors = true
 			continue
 		}
-		decls, errs := compileSource(inputPath, src)
+		decls, errs := compileSource(inputPath, src, origins)
 		if len(errs) > 0 {
 			printErrors(stderr, errs)
-			hasErrors = true
+			hasErrors = hasErrors || hasHardErrors(errs)
 		}
 		if len(cInputs) > 1 {
 			parser.MangleTUStatics(decls, fmt.Sprintf("__tu%d_", tuIdx))
@@ -367,7 +390,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			g := codegen.New()
 			g.BuildMode = buildMode
 			g.MainSymbol = mainSym
-			return g, g.Generate(prog)
+			return g, optimize.Assembly(g.Generate(prog), optimize.Plan9)
 		}
 
 		// Auto-bundle runtime/miniray.c in --go mode when user calls miniray
@@ -392,15 +415,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if p == "" {
 				return gen, "", false
 			}
-			src, err := readAndPreprocess(p, nil, includeDirs, defines, true, stderr)
+			src, origins, err := readAndPreprocess(p, nil, includeDirs, defines, true, stderr)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: runtime miniray.c: %v\n", err)
 				return nil, "", true
 			}
-			rtDecls, errs := compileSource(p, src)
+			rtDecls, errs := compileSource(p, src, origins)
 			if len(errs) > 0 {
 				printErrors(stderr, errs)
-				return nil, "", true
+				if hasHardErrors(errs) {
+					return nil, "", true
+				}
 			}
 			parser.MangleTUStatics(rtDecls, "__miniray_")
 			allDecls = append(allDecls, rtDecls...)
@@ -477,7 +502,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		prog := &parser.Program{Decls: allDecls}
 		gen := codegen.NewNative()
 		gen.TargetOS = effOS
-		asm = gen.Generate(prog)
+		gen.Debug = debugInfo
+		asm = optimize.Assembly(gen.Generate(prog), optimize.ATT)
 	}
 
 	wantAsm := emitAsmOnly || strings.HasSuffix(strings.ToLower(outputPath), ".s")
@@ -694,16 +720,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// Link to Linux ELF64 executable when targeting non-Windows.
 	if effOS != "windows" {
-		elfBin, err := elfwrite.Link(merged)
+		var elfBin []byte
+		var err error
+		if debugInfo {
+			compDir, _ := os.Getwd()
+			elfBin, err = elfwrite.LinkDebug(merged, compDir)
+		} else {
+			elfBin, err = elfwrite.Link(merged)
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "error: link elf64: %v\n", err)
 			return 1
 		}
 		return writeOutput(outputPath, elfBin, 0755, stdout, stderr)
 	}
-
 	// Link to PE32+ executable.
 	linkOpts := pewrite.Options{GUI: gui}
+	if debugInfo {
+		linkOpts.Debug = true
+		linkOpts.CompDir, _ = os.Getwd()
+	}
 	for _, lib := range linkLibs {
 		l := strings.ToLower(lib)
 		if l == "c" || l == "m" || l == "msvcrt" {
@@ -741,7 +777,11 @@ func writeOutput(outputPath string, data []byte, perm os.FileMode, stdout, stder
 
 func printErrors(stderr io.Writer, errs []errorMsg) {
 	for _, e := range errs {
-		fmt.Fprintf(stderr, "%s:%d:%d: error: %s\n", e.File, e.Line, e.Col, e.Message)
+		sev := "error"
+		if e.Warning {
+			sev = "warning"
+		}
+		fmt.Fprintf(stderr, "%s:%d:%d: %s: %s\n", e.File, e.Line, e.Col, sev, e.Message)
 		if e.Source != "" {
 			fmt.Fprintf(stderr, "  %s\n", e.Source)
 			if e.Col > 0 {
@@ -767,6 +807,7 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, "  -I dir                Add include search directory\n")
 	fmt.Fprintf(w, "  -D name[=val]         Define preprocessor macro\n")
 	fmt.Fprintf(w, "  -o file               Output path ('-' for stdout)\n")
+	fmt.Fprintf(w, "  -g                    Emit DWARF debug info (native ELF64 output)\n")
 	fmt.Fprintf(w, "  -buildmode mode       default|c-static (--go mode only)\n")
 	fmt.Fprintf(w, "  -subsystem kind       console|gui (Windows PE / --go)\n")
 	fmt.Fprintf(w, "  -l lib                Link against external DLL (Windows PE / --go)\n")
@@ -829,7 +870,7 @@ func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputP
 	}
 	defer os.RemoveAll(tmpDir)
 
-	bridge := codegen.GenerateGoBridgeWithLibs(gen, prog, "main", linkLibs)
+	bridge := codegen.GenerateGoBridgeWithImport(gen, prog, "main", linkLibs, gocrtImportPath)
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(bridge), 0644); err != nil {
 		fmt.Fprintf(stderr, "error: write bridge: %v\n", err)
 		return 1
@@ -852,13 +893,13 @@ func buildGoExecutable(gen codegen.GoCodegen, prog *parser.Program, asm, outputP
 	}
 	var goMod strings.Builder
 	fmt.Fprintf(&goMod, "module gocc_app\n\ngo %s\n", goVer)
-	if strings.Contains(bridge, `"goc/runtime/gocrt"`) {
-		root := findGocRoot()
-		if root == "" {
-			fmt.Fprintf(stderr, "error: cannot locate goc module root (for goc/runtime/gocrt)\n")
+	if strings.Contains(bridge, fmt.Sprintf("%q", gocrtImportPath)) {
+		// Vendor the runtime into the temporary module so building does not
+		// depend on the goc source tree being installed next to gocc.
+		if err := writeGocrtSources(filepath.Join(tmpDir, "gocrt")); err != nil {
+			fmt.Fprintf(stderr, "error: write gocrt runtime: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(&goMod, "\nrequire goc v0.0.0\n\nreplace goc => %s\n", filepath.ToSlash(root))
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod.String()), 0644); err != nil {
 		fmt.Fprintf(stderr, "error: write go.mod: %v\n", err)
@@ -919,6 +960,54 @@ func findGocRoot() string {
 	return ""
 }
 
+// writeGocrtSources materializes the bundled gocrt runtime package into dir.
+func writeGocrtSources(dir string) error {
+	for name, content := range bundle.Gocrt {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var embeddedIncludes struct {
+	once sync.Once
+	dir  string
+}
+
+// embeddedIncludeDir materializes the bundled standard headers once per
+// process and returns the directory holding them.
+func embeddedIncludeDir() string {
+	embeddedIncludes.once.Do(func() {
+		dir, err := os.MkdirTemp("", "gocc-include-*")
+		if err != nil {
+			return
+		}
+		for name, content := range bundle.Headers {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+				os.RemoveAll(dir)
+				return
+			}
+		}
+		embeddedIncludes.dir = dir
+	})
+	return embeddedIncludes.dir
+}
+
+// cleanupEmbeddedIncludes removes the materialized headers, if any.
+func cleanupEmbeddedIncludes() {
+	if embeddedIncludes.dir == "" {
+		return
+	}
+	os.RemoveAll(embeddedIncludes.dir)
+	embeddedIncludes.dir = ""
+	embeddedIncludes.once = sync.Once{}
+}
+
 func exeSuffix() string {
 	if os.PathSeparator == '\\' {
 		return ".exe"
@@ -952,30 +1041,34 @@ func compileToNativeObject(path string, includes, defines []string, stderr io.Wr
 }
 
 func compileToNativeObjectForOS(path, targetOS string, includes, defines []string, stderr io.Writer) (*asmx64.Object, error) {
-	src, err := readAndPreprocess(path, nil, includes, defines, false, stderr)
+	src, origins, err := readAndPreprocess(path, nil, includes, defines, false, stderr)
 	if err != nil {
 		return nil, err
 	}
-	decls, errs := compileSource(path, src)
+	decls, errs := compileSource(path, src, origins)
 	if len(errs) > 0 {
 		printErrors(stderr, errs)
-		return nil, fmt.Errorf("parse errors in %s", path)
+		if hasHardErrors(errs) {
+			return nil, fmt.Errorf("parse errors in %s", path)
+		}
 	}
 	gen := codegen.NewNative()
 	gen.TargetOS = targetOS
-	asm := gen.Generate(&parser.Program{Decls: decls})
+	asm := optimize.Assembly(gen.Generate(&parser.Program{Decls: decls}), optimize.ATT)
 	return asmx64.Assemble(asm)
 }
 
 func compileWinCompatObject(path, targetOS string, includes, defines []string, existing map[string]int, stderr io.Writer) (*asmx64.Object, error) {
-	src, err := readAndPreprocess(path, nil, includes, defines, false, stderr)
+	src, origins, err := readAndPreprocess(path, nil, includes, defines, false, stderr)
 	if err != nil {
 		return nil, err
 	}
-	decls, errs := compileSource(path, src)
+	decls, errs := compileSource(path, src, origins)
 	if len(errs) > 0 {
 		printErrors(stderr, errs)
-		return nil, fmt.Errorf("parse errors in %s", path)
+		if hasHardErrors(errs) {
+			return nil, fmt.Errorf("parse errors in %s", path)
+		}
 	}
 	filtered := make([]parser.Node, 0, len(decls))
 	for _, d := range decls {
@@ -988,27 +1081,43 @@ func compileWinCompatObject(path, targetOS string, includes, defines []string, e
 	}
 	gen := codegen.NewNative()
 	gen.TargetOS = targetOS
-	asm := gen.Generate(&parser.Program{Decls: filtered})
+	asm := optimize.Assembly(gen.Generate(&parser.Program{Decls: filtered}), optimize.ATT)
 	return asmx64.Assemble(asm)
 }
 
-func readAndPreprocess(path string, stdin io.Reader, includes, defines []string, goCompat bool, stderr io.Writer) (string, error) {
+func readAndPreprocess(path string, stdin io.Reader, includes, defines []string, goCompat bool, stderr io.Writer) (string, []preprocessor.LineOrigin, error) {
 	pp := preprocessor.New()
 	wd, _ := os.Getwd()
-	pp.AddIncludeDir(wd)
+	haveHeaders := false
+	addInclude := func(dir string) {
+		pp.AddIncludeDir(dir)
+		if !haveHeaders {
+			if st, err := os.Stat(filepath.Join(dir, "stdio.h")); err == nil && !st.IsDir() {
+				haveHeaders = true
+			}
+		}
+	}
+	addInclude(wd)
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		pp.AddIncludeDir(filepath.Join(dir, "include"))
-		pp.AddIncludeDir(filepath.Join(dir, "..", "include"))
-		pp.AddIncludeDir(filepath.Join(dir, "..", "..", "include"))
+		addInclude(filepath.Join(dir, "include"))
+		addInclude(filepath.Join(dir, "..", "include"))
+		addInclude(filepath.Join(dir, "..", "..", "include"))
 	}
-	pp.AddIncludeDir(filepath.Join(wd, "include"))
-	pp.AddIncludeDir(filepath.Join(wd, "..", "include"))
+	addInclude(filepath.Join(wd, "include"))
+	addInclude(filepath.Join(wd, "..", "include"))
 	if root := findGocRoot(); root != "" {
-		pp.AddIncludeDir(filepath.Join(root, "include"))
+		addInclude(filepath.Join(root, "include"))
 	}
 	for _, d := range includes {
-		pp.AddIncludeDir(d)
+		addInclude(d)
+	}
+	// Fall back to the headers embedded in the binary so an installed gocc
+	// does not need the goc source tree.
+	if !haveHeaders {
+		if dir := embeddedIncludeDir(); dir != "" {
+			pp.AddIncludeDir(dir)
+		}
 	}
 	for _, d := range defines {
 		if parts := strings.SplitN(d, "=", 2); len(parts) == 2 {
@@ -1024,45 +1133,91 @@ func readAndPreprocess(path string, stdin io.Reader, includes, defines []string,
 	}
 	if path == "-" {
 		if stdin == nil {
-			return "", fmt.Errorf("stdin is nil")
+			return "", nil, fmt.Errorf("stdin is nil")
 		}
 		b, err := io.ReadAll(stdin)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		out, err := pp.ProcessString(string(b), "<stdin>")
 		for _, w := range pp.Warnings {
 			fmt.Fprintf(stderr, "warning: %s\n", w)
 		}
-		return out, err
+		return out, pp.LineOrigins(), err
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".i" {
 		b, err := os.ReadFile(path)
-		return string(b), err
+		return string(b), nil, err
 	}
 	out, err := pp.Process(path)
 	for _, w := range pp.Warnings {
 		fmt.Fprintf(stderr, "warning: %s\n", w)
 	}
-	return out, err
+	return out, pp.LineOrigins(), err
 }
 
-func compileSource(inputPath, src string) ([]parser.Node, []errorMsg) {
+func compileSource(inputPath, src string, origins []preprocessor.LineOrigin) ([]parser.Node, []errorMsg) {
 	lines := strings.Split(src, "\n")
 	l := lexer.New(src)
 	p := parser.New(l)
 	prog := p.ParseProgram()
+	for _, d := range prog.Decls {
+		if fd, ok := d.(*parser.FunctionDecl); ok && fd.File == "" {
+			fd.File = inputPath
+		}
+	}
 	var errs []errorMsg
+
+	addDiag := func(line, col int, msg string, warning bool) {
+		file, oline := originOf(origins, inputPath, line)
+		errs = append(errs, errorMsg{
+			File:    file,
+			Line:    oline,
+			Col:     col,
+			Message: msg,
+			Source:  sourceLineFor(file, oline, lines, line),
+			Warning: warning,
+		})
+	}
 	for _, e := range l.Errors() {
 		line, col, msg := parseError(e)
-		errs = append(errs, errorMsg{File: inputPath, Line: line, Col: col, Message: msg, Source: sourceLine(lines, line)})
+		addDiag(line, col, msg, false)
 	}
 	for _, e := range p.Errors() {
 		line, col, msg := parseError(e)
-		errs = append(errs, errorMsg{File: inputPath, Line: line, Col: col, Message: msg, Source: sourceLine(lines, line)})
+		addDiag(line, col, msg, false)
 	}
+	for _, d := range sema.Check(prog) {
+		addDiag(d.Pos.Line, d.Pos.Col, d.Message, d.Severity == sema.Warning)
+	}
+	// Diagnostics above use the preprocessed coordinates; codegen (and debug
+	// info) should see original source coordinates.
+	remapPositions(prog.Decls, origins, inputPath)
 	return prog.Decls, errs
+}
+
+// originOf maps a line of preprocessed source back to the file and line it
+// came from, using the preprocessor line map.
+func originOf(origins []preprocessor.LineOrigin, inputPath string, line int) (string, int) {
+	if line >= 1 && line <= len(origins) {
+		if o := origins[line-1]; o.File != "" {
+			return o.File, o.Line
+		}
+	}
+	return inputPath, line
+}
+
+// sourceLineFor returns the source text for a diagnostic. It prefers the
+// original file so errors inside #included headers show the right text.
+func sourceLineFor(file string, line int, fallback []string, fallbackLine int) string {
+	if data, err := os.ReadFile(file); err == nil {
+		lines := strings.Split(string(data), "\n")
+		if line >= 1 && line <= len(lines) {
+			return strings.TrimRight(lines[line-1], "\r")
+		}
+	}
+	return sourceLine(fallback, fallbackLine)
 }
 
 func parseError(e string) (int, int, string) {

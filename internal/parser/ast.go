@@ -10,6 +10,12 @@ type Node interface {
 
 // ----- Types -----
 
+// Pos is a 1-based source position used for diagnostics.
+type Pos struct {
+	Line int
+	Col  int
+}
+
 // TypeSpec represents a C type with size tracking.
 type TypeSpec struct {
 	Base         string      // "char", "short", "int", "long", "int128", "void", "struct", "union", "bool", "float", "double", "ldouble", "complex_float", "complex_double"
@@ -136,6 +142,7 @@ func (p *Program) String() string { return "Program" }
 
 // GlobalDecl represents a global variable declaration: `int x;` or `int *x;`
 type GlobalDecl struct {
+	Pos      Pos
 	Type     TypeSpec
 	Name     string
 	Init     Expr
@@ -149,6 +156,8 @@ func (g *GlobalDecl) String() string { return fmt.Sprintf("GlobalDecl(%s %s)", g
 
 // FunctionDecl represents a function definition (or extern declaration).
 type FunctionDecl struct {
+	Pos           Pos
+	File          string // source file the function was parsed from
 	Type          TypeSpec
 	Name          string
 	Params        []ParamDecl
@@ -167,6 +176,7 @@ func (f *FunctionDecl) String() string {
 
 // ParamDecl represents a function parameter.
 type ParamDecl struct {
+	Pos  Pos
 	Type TypeSpec
 	Name string
 }
@@ -196,6 +206,7 @@ func (c *CompoundStmt) stmtNode()      {}
 
 // VarDecl represents a local variable declaration: `int x;` or `int x = expr;`
 type VarDecl struct {
+	Pos      Pos
 	Type     TypeSpec
 	Name     string
 	Init     Expr // may be nil
@@ -206,6 +217,7 @@ func (v *VarDecl) String() string { return fmt.Sprintf("VarDecl(%s %s)", v.Type,
 
 // ExprStmt is an expression statement: expr;
 type ExprStmt struct {
+	Pos  Pos
 	Expr Expr
 }
 
@@ -214,6 +226,7 @@ func (e *ExprStmt) stmtNode()      {}
 
 // IfStmt represents if (cond) then [else else].
 type IfStmt struct {
+	Pos  Pos
 	Cond Expr
 	Then Stmt
 	Else Stmt // may be nil
@@ -224,6 +237,7 @@ func (i *IfStmt) stmtNode()      {}
 
 // WhileStmt represents while (cond) body.
 type WhileStmt struct {
+	Pos  Pos
 	Cond Expr
 	Body Stmt
 }
@@ -233,6 +247,7 @@ func (w *WhileStmt) stmtNode()      {}
 
 // ForStmt represents for (init; cond; post) body.
 type ForStmt struct {
+	Pos  Pos
 	Init StmtOrDecl // may have nil Stmt and nil Decl
 	Cond Expr       // may be nil
 	Post Expr       // may be nil
@@ -244,6 +259,7 @@ func (f *ForStmt) stmtNode()      {}
 
 // ReturnStmt represents return [expr];
 type ReturnStmt struct {
+	Pos  Pos
 	Expr Expr // may be nil
 }
 
@@ -251,19 +267,20 @@ func (r *ReturnStmt) String() string { return "ReturnStmt" }
 func (r *ReturnStmt) stmtNode()      {}
 
 // BreakStmt represents break;
-type BreakStmt struct{}
+type BreakStmt struct{ Pos Pos }
 
 func (b *BreakStmt) String() string { return "BreakStmt" }
 func (b *BreakStmt) stmtNode()      {}
 
 // ContinueStmt represents continue;
-type ContinueStmt struct{}
+type ContinueStmt struct{ Pos Pos }
 
 func (c *ContinueStmt) String() string { return "ContinueStmt" }
 func (c *ContinueStmt) stmtNode()      {}
 
 // DoWhileStmt represents do { body } while (cond);
 type DoWhileStmt struct {
+	Pos  Pos
 	Body Stmt
 	Cond Expr
 }
@@ -273,6 +290,7 @@ func (d *DoWhileStmt) stmtNode()      {}
 
 // SwitchStmt represents switch (expr) { case ... }
 type SwitchStmt struct {
+	Pos      Pos
 	Cond     Expr
 	Cases    []CaseClause
 	Default  Stmt // may be nil
@@ -280,6 +298,7 @@ type SwitchStmt struct {
 }
 
 type CaseClause struct {
+	Pos   Pos
 	Value Expr // nil for default
 	Body  Stmt
 }
@@ -287,6 +306,7 @@ type CaseClause struct {
 func (s *SwitchStmt) String() string { return "SwitchStmt" }
 func (s *SwitchStmt) stmtNode()      {}
 type GotoStmt struct {
+	Pos   Pos
 	Label string
 }
 
@@ -295,6 +315,7 @@ func (g *GotoStmt) stmtNode()      {}
 
 // LabelStmt represents label: statement
 type LabelStmt struct {
+	Pos  Pos
 	Name string
 	Stmt Stmt
 }
@@ -304,6 +325,7 @@ func (l *LabelStmt) stmtNode()      {}
 
 // AsmStmt represents asm("instructions");
 type AsmStmt struct {
+	Pos Pos
 	Asm string // the assembly text (without quotes, escape sequences resolved)
 }
 
@@ -366,6 +388,7 @@ func (e *NullptrExpr) exprNode()      {}
 
 // IdentExpr is a variable/function reference.
 type IdentExpr struct {
+	Pos  Pos
 	Name string
 }
 

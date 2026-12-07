@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"debug/dwarf"
+	"debug/elf"
 	"encoding/binary"
 	"os"
 	"os/exec"
@@ -192,5 +194,108 @@ int main(int argc, char **argv) {
 	}
 	if len(goElf) < 64 || !bytes.Equal(goElf[:4], []byte{0x7F, 'E', 'L', 'F'}) {
 		t.Fatalf("expected valid Go-compiled Linux ELF, got %x", goElf[:4])
+	}
+}
+
+func TestEmbeddedRuntimeAndHeaders(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeGocrtSources(dir); err != nil {
+		t.Fatalf("writeGocrtSources: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "gocrt.go"))
+	if err != nil {
+		t.Fatalf("gocrt.go not materialized: %v", err)
+	}
+	if !strings.Contains(string(b), "package gocrt") {
+		t.Fatalf("gocrt.go does not look like the runtime:\n%s", string(b[:80]))
+	}
+
+	inc := embeddedIncludeDir()
+	if inc == "" {
+		t.Fatal("embeddedIncludeDir returned an empty path")
+	}
+	if _, err := os.Stat(filepath.Join(inc, "stdio.h")); err != nil {
+		t.Fatalf("stdio.h not materialized: %v", err)
+	}
+	cleanupEmbeddedIncludes()
+	if _, err := os.Stat(inc); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed, stat err = %v", inc, err)
+	}
+}
+
+func TestNativeDebugInfoELF(t *testing.T) {
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "dbg.c")
+	src := "int work(int n) {\n    int s = 0;\n    for (int i = 0; i < n; i++) s += i;\n    return s;\n}\nint main(void) { return work(3); }\n"
+	if err := os.WriteFile(cPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	elfPath := filepath.Join(dir, "dbg")
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"-g", "-target", "linux", cPath, "-o", elfPath}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("gocc -g failed: %s", errBuf.String())
+	}
+
+	ef, err := elf.Open(elfPath)
+	if err != nil {
+		t.Fatalf("open ELF: %v", err)
+	}
+	defer ef.Close()
+	d, err := ef.DWARF()
+	if err != nil {
+		t.Fatalf("parse DWARF: %v", err)
+	}
+
+	cuName := ""
+	lineAddrs := map[int]uint64{}
+	funcLines := map[string]int{}
+	r := d.Reader()
+	for {
+		e, err := r.Next()
+		if err != nil {
+			t.Fatalf("read DIE: %v", err)
+		}
+		if e == nil {
+			break
+		}
+		switch e.Tag {
+		case dwarf.TagCompileUnit:
+			if n, ok := e.Val(dwarf.AttrName).(string); ok {
+				cuName = n
+			}
+			lr, err := d.LineReader(e)
+			if err != nil {
+				t.Fatalf("line reader: %v", err)
+			}
+			if lr != nil {
+				var le dwarf.LineEntry
+				for {
+					if err := lr.Next(&le); err != nil {
+						break
+					}
+					if le.EndSequence {
+						continue
+					}
+					lineAddrs[le.Line] = le.Address
+				}
+			}
+		case dwarf.TagSubprogram:
+			name, _ := e.Val(dwarf.AttrName).(string)
+			if dl, ok := e.Val(dwarf.AttrDeclLine).(int64); ok {
+				funcLines[name] = int(dl)
+			}
+		}
+	}
+
+	if !strings.Contains(cuName, "dbg.c") {
+		t.Errorf("compile unit name = %q, want it to contain dbg.c", cuName)
+	}
+	if funcLines["work"] != 1 || funcLines["main"] != 6 {
+		t.Errorf("subprogram decl lines = %v, want work=1 main=6", funcLines)
+	}
+	for _, line := range []int{2, 3, 4, 6} {
+		if _, ok := lineAddrs[line]; !ok {
+			t.Errorf("missing line table entry for line %d (have %v)", line, lineAddrs)
+		}
 	}
 }

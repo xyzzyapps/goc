@@ -2,11 +2,15 @@ package pewrite
 
 import (
 	"bytes"
+	"debug/dwarf"
+	"debug/pe"
 	"encoding/binary"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -110,5 +114,97 @@ func TestLinkErrorsOnMissingMainAndUndefinedSymbol(t *testing.T) {
 	_, err = Link(objUndef, false)
 	if err == nil || !strings.Contains(err.Error(), "definitely_does_not_exist_xyz") {
 		t.Fatalf("expected undefined symbol error, got: %v", err)
+	}
+}
+
+func TestLinkDebugSections(t *testing.T) {
+	src := ".file 1 \"dbg.c\"\n" +
+		"\t.text\n" +
+		"\t.globl main\n" +
+		"main:\n" +
+		"\t.loc 1 2\n" +
+		"\t.gocfunc main, 2\n" +
+		"\tmovq $0, %rax\n" +
+		"\t.loc 1 3\n" +
+		"\taddq $1, %rax\n" +
+		"\tret\n"
+	obj, err := asmx64.Assemble(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := LinkWithOptions(obj, Options{Debug: true, CompDir: "C:/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The COFF string table follows the (empty) symbol table.
+	peOff := int(binary.LittleEndian.Uint32(exe[0x3c:]))
+	symPtr := int(binary.LittleEndian.Uint32(exe[peOff+12:]))
+	nsyms := int(binary.LittleEndian.Uint32(exe[peOff+16:]))
+	strTab := exe[symPtr+nsyms*18:]
+	if len(strTab) < 4 {
+		t.Fatal("missing COFF string table")
+	}
+	strLen := int(binary.LittleEndian.Uint32(strTab))
+	if strLen > len(strTab) {
+		t.Fatalf("string table length %d exceeds file data %d", strLen, len(strTab))
+	}
+	strData := strTab[4:strLen]
+	resolve := func(n string) string {
+		if strings.HasPrefix(n, "/") {
+			off, _ := strconv.Atoi(n[1:])
+			if off < len(strData) {
+				rest := strData[off:]
+				if i := bytes.IndexByte(rest, 0); i >= 0 {
+					return string(rest[:i])
+				}
+			}
+		}
+		return n
+	}
+
+	f, err := pe.NewFile(bytes.NewReader(exe))
+	if err != nil {
+		t.Fatalf("parse PE: %v", err)
+	}
+	secs := map[string][]byte{}
+	for _, s := range f.Sections {
+		data, err := io.ReadAll(io.LimitReader(s.Open(), int64(s.VirtualSize)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		secs[resolve(s.Name)] = data
+	}
+	for _, want := range []string{".debug_abbrev", ".debug_info", ".debug_line"} {
+		if len(secs[want]) == 0 {
+			t.Fatalf("missing %s section (have %d sections)", want, len(secs))
+		}
+	}
+
+	d, err := dwarf.New(secs[".debug_abbrev"], nil, nil, secs[".debug_info"], secs[".debug_line"], nil, nil, nil)
+	if err != nil {
+		t.Fatalf("parse DWARF: %v", err)
+	}
+	r := d.Reader()
+	e, err := r.Next()
+	if err != nil || e == nil {
+		t.Fatalf("compile unit: entry=%v err=%v", e, err)
+	}
+	if e.Tag != dwarf.TagCompileUnit {
+		t.Fatalf("first DIE tag = %v, want compile unit", e.Tag)
+	}
+	if name, _ := e.Val(dwarf.AttrName).(string); !strings.Contains(name, "dbg.c") {
+		t.Errorf("CU name = %q, want it to contain dbg.c", name)
+	}
+	lr, err := d.LineReader(e)
+	if err != nil || lr == nil {
+		t.Fatalf("line reader: %v", err)
+	}
+	var le dwarf.LineEntry
+	if err := lr.Next(&le); err != nil {
+		t.Fatalf("line entry: %v", err)
+	}
+	if le.Line != 2 {
+		t.Errorf("first line entry = %d, want 2", le.Line)
 	}
 }

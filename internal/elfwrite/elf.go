@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"goc/internal/asmx64"
+	"goc/internal/dwarf"
 )
 
 const (
@@ -18,6 +19,17 @@ const (
 // Link links obj into a static Linux x86-64 ELF64 executable.
 // The object must define "main" and have no unresolved external symbols.
 func Link(obj *asmx64.Object) ([]byte, error) {
+	return link(obj, false, "")
+}
+
+// LinkDebug is like Link and additionally emits DWARF debug sections
+// (.debug_abbrev, .debug_info, .debug_line) together with section headers so
+// debuggers can locate them. compDir is recorded as the compilation directory.
+func LinkDebug(obj *asmx64.Object, compDir string) ([]byte, error) {
+	return link(obj, true, compDir)
+}
+
+func link(obj *asmx64.Object, debug bool, compDir string) ([]byte, error) {
 	if obj == nil {
 		return nil, fmt.Errorf("nil object")
 	}
@@ -164,6 +176,39 @@ func Link(obj *asmx64.Object) ([]byte, error) {
 	}
 
 	fileSize := dataFileOff + uint64(len(db))
+
+	// Build DWARF debug sections and the section header layout when asked.
+	var debugSecs []debugSection
+	var shstr []byte
+	var shstrOff, shoff uint64
+	var shstrTabName uint32
+	shnum := 0
+	shstrndx := 0
+	if debug {
+		sections := dwarf.FromObject(obj, textVA+uint64(stubLen), "gocc", compDir)
+		off := fileSize
+		shstr = append(shstr, 0)
+		for _, name := range []string{".debug_abbrev", ".debug_info", ".debug_line"} {
+			data, ok := sections[name]
+			if !ok {
+				continue
+			}
+			off = align64(off, 8)
+			debugSecs = append(debugSecs, debugSection{name: name, nameOff: uint32(len(shstr)), off: off, data: data})
+			shstr = append(shstr, name...)
+			shstr = append(shstr, 0)
+			off += uint64(len(data))
+		}
+		shstrOff = align64(off, 8)
+		shstrTabName = uint32(len(shstr))
+		shstr = append(shstr, ".shstrtab"...)
+		shstr = append(shstr, 0)
+		shoff = align64(shstrOff+uint64(len(shstr)), 8)
+		shnum = len(debugSecs) + 2
+		shstrndx = len(debugSecs) + 1
+		fileSize = shoff + uint64(shnum)*64
+	}
+
 	out := make([]byte, fileSize)
 
 	// ELF64 Header (64 bytes)
@@ -202,7 +247,39 @@ func Link(obj *asmx64.Object) ([]byte, error) {
 	copy(out[rdataFileOff:], obj.Rdata)
 	copy(out[dataFileOff:], db)
 
+	if debug {
+		for _, s := range debugSecs {
+			copy(out[s.off:], s.data)
+		}
+		copy(out[shstrOff:], shstr)
+		putShdr := func(idx int, nameOff, typ uint32, off, size uint64) {
+			sh := out[shoff+uint64(idx)*64:]
+			binary.LittleEndian.PutUint32(sh[0:], nameOff)
+			binary.LittleEndian.PutUint32(sh[4:], typ)
+			binary.LittleEndian.PutUint64(sh[24:], off)
+			binary.LittleEndian.PutUint64(sh[32:], size)
+			binary.LittleEndian.PutUint64(sh[48:], 1) // sh_addralign
+		}
+		for i, s := range debugSecs {
+			putShdr(i+1, s.nameOff, 1 /* SHT_PROGBITS */, s.off, uint64(len(s.data)))
+		}
+		putShdr(shstrndx, shstrTabName, 3 /* SHT_STRTAB */, shstrOff, uint64(len(shstr)))
+		binary.LittleEndian.PutUint64(out[40:], shoff)          // e_shoff
+		binary.LittleEndian.PutUint16(out[58:], 64)             // e_shentsize
+		binary.LittleEndian.PutUint16(out[60:], uint16(shnum))  // e_shnum
+		binary.LittleEndian.PutUint16(out[62:], uint16(shstrndx)) // e_shstrndx
+	}
+
 	return out, nil
+}
+
+// debugSection is one non-allocated ELF section emitted after the loadable
+// segments.
+type debugSection struct {
+	name    string
+	nameOff uint32
+	off     uint64
+	data    []byte
 }
 
 func align64(v, a uint64) uint64 {

@@ -243,6 +243,14 @@ func GenerateGoBridge(g GoCodegen, prog *parser.Program, pkgName string) string 
 // pure-Go (CGO_ENABLED=0) dynamic DLL FFI wrappers and automatic Win64 callback
 // registrations for referenced external Windows / -l <dll> symbols.
 func GenerateGoBridgeWithLibs(g GoCodegen, prog *parser.Program, pkgName string, linkLibs []string) string {
+	return GenerateGoBridgeWithImport(g, prog, pkgName, linkLibs, "goc/runtime/gocrt")
+}
+
+// GenerateGoBridgeWithImport is like GenerateGoBridgeWithLibs but imports the
+// C runtime from gocrtPath instead of goc/runtime/gocrt. gocc uses this to
+// build self-contained programs that vendor gocrt into the temporary module
+// rather than depending on the goc source tree.
+func GenerateGoBridgeWithImport(g GoCodegen, prog *parser.Program, pkgName string, linkLibs []string, gocrtPath string) string {
 	if pkgName == "" {
 		pkgName = "main"
 	}
@@ -371,7 +379,7 @@ func GenerateGoBridgeWithLibs(g GoCodegen, prog *parser.Program, pkgName string,
 		imports = append(imports, `"runtime"`, `"unsafe"`)
 	}
 	if len(syms) > 0 || emitMain || len(extWrappers) > 0 || len(cbFuncs) > 0 {
-		imports = append(imports, `"goc/runtime/gocrt"`)
+		imports = append(imports, fmt.Sprintf("%q", gocrtPath))
 	}
 	if len(imports) > 0 {
 		b.WriteString("import (\n")

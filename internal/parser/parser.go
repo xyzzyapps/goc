@@ -51,6 +51,7 @@ type Parser struct {
 	structs      map[string]TypeSpec // named struct/union types
 	enumVal      int64               // current auto-increment value for enum
 	pendingDecls []Node              // queued declarations from comma-separated top-level decls
+	switchDepth  int                 // nesting depth of switch statements (for case/default context)
 }
 
 // New creates a new Parser that will read tokens from the given lexer.
@@ -94,6 +95,11 @@ func (p *Parser) ParseProgram() *Program {
 }
 
 // ----- helpers -----
+
+// pos returns the source position of the current token.
+func (p *Parser) pos() Pos {
+	return Pos{Line: p.tok.Line, Col: p.tok.Col}
+}
 
 func (p *Parser) advance() {
 	p.tok = p.l.Next()
@@ -247,7 +253,10 @@ func (p *Parser) parseTopLevel() Node {
 			isExtern = true
 			p.advance()
 		case lexer.KW_INLINE, lexer.KW_NORETURN, lexer.KW_EXTENSION,
-			lexer.KW_REGISTER, lexer.KW_THREAD_LOCAL, lexer.KW_ATOMIC, lexer.KW_CONSTEXPR:
+			lexer.KW_REGISTER, lexer.KW_ATOMIC, lexer.KW_CONSTEXPR:
+			p.advance()
+		case lexer.KW_THREAD_LOCAL:
+			p.errorAtToken("_Thread_local is not supported")
 			p.advance()
 		case lexer.KW_ATTRIBUTE:
 			leadingAttrs = mergeAttrs(leadingAttrs, p.parseGccAttributes())
@@ -340,9 +349,11 @@ func (p *Parser) parseTopLevelAfterBase(base TypeSpec, isExtern, isStatic bool, 
 	}
 	attrs = mergeAttrs(attrs, p.skipExtAttrs())
 	if p.tok.Type == lexer.IDENTIFIER && p.peekToken().Type == lexer.LPAREN {
+		namePos := p.pos()
 		name := p.tok.Value
 		p.advance()
 		fd := p.parseFunction(firstTS, name, attrs)
+		fd.Pos = namePos
 		if isExtern {
 			fd.IsExtern = true
 		}
@@ -353,6 +364,7 @@ func (p *Parser) parseTopLevelAfterBase(base TypeSpec, isExtern, isStatic bool, 
 	}
 	var decls []Node
 	for i := 0; ; i++ {
+		declPos := p.pos()
 		ts := base
 		if i == 0 {
 			ts = firstTS
@@ -376,6 +388,7 @@ func (p *Parser) parseTopLevelAfterBase(base TypeSpec, isExtern, isStatic bool, 
 			ts = inferArrayLenFromInit(ts, ginit)
 		}
 		decls = append(decls, &GlobalDecl{
+			Pos:      declPos,
 			Type:     ts,
 			Name:     name,
 			Init:     ginit,
@@ -606,8 +619,11 @@ func (p *Parser) parseTypeSpecInner(consumePtrs bool) TypeSpec {
 	for {
 		switch p.tok.Type {
 		case lexer.KW_VOLATILE, lexer.KW_RESTRICT, lexer.KW_CONST,
-			lexer.KW_ATOMIC, lexer.KW_THREAD_LOCAL, lexer.KW_REGISTER,
+			lexer.KW_ATOMIC, lexer.KW_REGISTER,
 			lexer.KW_STATIC, lexer.KW_CONSTEXPR:
+			p.advance()
+		case lexer.KW_THREAD_LOCAL:
+			p.errorAtToken("_Thread_local is not supported")
 			p.advance()
 		case lexer.KW_ALIGNAS:
 			p.advance()
@@ -725,6 +741,7 @@ doneQuals:
 			if p.tok.Type == lexer.KW_DOUBLE {
 				p.advance()
 			} else if p.tok.Type == lexer.KW_LONG {
+				p.errorAtToken("long double is not supported")
 				p.advance()
 				if p.tok.Type == lexer.KW_DOUBLE {
 					p.advance()
@@ -761,6 +778,7 @@ doneQuals:
 		ts.Base = "long"
 		p.advance()
 		if p.tok.Type == lexer.KW_DOUBLE {
+			p.errorAtToken("long double is not supported")
 			p.advance()
 			if p.tok.Type == lexer.KW_COMPLEX {
 				p.advance()
@@ -770,9 +788,9 @@ doneQuals:
 				ts.Size = 16
 				goto parsePointers
 			}
-			ts.Base = "ldouble"
+			ts.Base = "double"
 			ts.IsFloat = true
-			ts.Size = 16
+			ts.Size = 8
 			goto parsePointers
 		}
 		if p.tok.Type == lexer.KW_LONG {
@@ -952,6 +970,7 @@ func (p *Parser) parseParamList() ([]ParamDecl, bool) {
 			isVariadic = true
 			break
 		}
+		paramPos := p.pos()
 		if !p.isTypeKeyword() {
 			p.errorExpected("expected parameter type")
 			break
@@ -1040,7 +1059,7 @@ func (p *Parser) parseParamList() ([]ParamDecl, bool) {
 			pts.Size = 8
 		}
 		p.skipExtAttrs()
-		params = append(params, ParamDecl{Type: pts, Name: pname})
+		params = append(params, ParamDecl{Pos: paramPos, Type: pts, Name: pname})
 		if !p.match(lexer.COMMA) {
 			break
 		}
@@ -1119,18 +1138,25 @@ func (p *Parser) parseStatement() Stmt {
 		return &ExprStmt{}
 	}
 	if p.tok.Type == lexer.IDENTIFIER && p.l.PeekToken().Type == lexer.COLON {
+		labelPos := p.pos()
 		name := p.tok.Value
 		p.advance()
 		p.expect(lexer.COLON)
-		return &LabelStmt{Name: name, Stmt: p.parseStatement()}
+		return &LabelStmt{Pos: labelPos, Name: name, Stmt: p.parseStatement()}
 	}
 	switch p.tok.Type {
 	case lexer.KW_CASE:
+		if p.switchDepth == 0 {
+			p.errorAtToken("case label not within a switch statement")
+		}
 		p.advance()
 		p.parseAssignmentExpr()
 		p.expect(lexer.COLON)
 		return p.parseStatement()
 	case lexer.KW_DEFAULT:
+		if p.switchDepth == 0 {
+			p.errorAtToken("default label not within a switch statement")
+		}
 		p.advance()
 		p.expect(lexer.COLON)
 		return p.parseStatement()
@@ -1145,18 +1171,21 @@ func (p *Parser) parseStatement() Stmt {
 	case lexer.KW_RETURN:
 		return p.parseReturnStmt()
 	case lexer.KW_BREAK:
+		breakPos := p.pos()
 		p.advance()
 		p.expect(lexer.SEMICOLON)
-		return &BreakStmt{}
+		return &BreakStmt{Pos: breakPos}
 	case lexer.KW_CONTINUE:
+		contPos := p.pos()
 		p.advance()
 		p.expect(lexer.SEMICOLON)
-		return &ContinueStmt{}
+		return &ContinueStmt{Pos: contPos}
 	case lexer.KW_DO:
 		return p.parseDoWhileStmt()
 	case lexer.KW_SWITCH:
 		return p.parseSwitchStmt()
 	case lexer.KW_GOTO:
+		gotoPos := p.pos()
 		p.advance()
 		if p.tok.Type != lexer.IDENTIFIER {
 			p.errorExpected("expected label name after goto")
@@ -1165,8 +1194,9 @@ func (p *Parser) parseStatement() Stmt {
 		label := p.tok.Value
 		p.advance()
 		p.expect(lexer.SEMICOLON)
-		return &GotoStmt{Label: label}
+		return &GotoStmt{Pos: gotoPos, Label: label}
 	case lexer.KW_ASM:
+		asmPos := p.pos()
 		p.advance()
 		p.skipExt()
 		for p.tok.Type == lexer.KW_VOLATILE || p.tok.Type == lexer.KW_INLINE || p.tok.Type == lexer.KW_GOTO {
@@ -1195,16 +1225,17 @@ func (p *Parser) parseStatement() Stmt {
 			p.advance()
 		}
 		p.match(lexer.SEMICOLON)
-		return &AsmStmt{Asm: asmStr}
+		return &AsmStmt{Pos: asmPos, Asm: asmStr}
 	case lexer.SEMICOLON:
 		p.advance()
 		return &ExprStmt{}
 	}
 
 	// Expression statement
+	exprPos := p.pos()
 	expr := p.parseExpr()
 	p.expect(lexer.SEMICOLON)
-	return &ExprStmt{Expr: expr}
+	return &ExprStmt{Pos: exprPos, Expr: expr}
 }
 
 // parseCompoundStmt parses { stmt* }
@@ -1236,11 +1267,12 @@ func (p *Parser) parseCompoundStmt() *CompoundStmt {
 			nextTok := p.l.PeekToken()
 			if nextTok.Type == lexer.COLON {
 				// This is a label: label: stmt
+				labelPos := p.pos()
 				labelName := p.tok.Value
 				p.advance() // consume identifier
 				p.expect(lexer.COLON) // consume :
 				stmt := p.parseStatement()
-				cs.Items = append(cs.Items, StmtOrDecl{Stmt: &LabelStmt{Name: labelName, Stmt: stmt}})
+				cs.Items = append(cs.Items, StmtOrDecl{Stmt: &LabelStmt{Pos: labelPos, Name: labelName, Stmt: stmt}})
 			} else if p.isTypeKeyword() {
 				cs.Items = append(cs.Items, p.parseLocalDeclList(isStatic)...)
 			} else {
@@ -1267,6 +1299,7 @@ func (p *Parser) parseLocalDeclList(isStatic bool) []StmtOrDecl {
 		return items
 	}
 	for {
+		declPos := p.pos()
 		ts := base
 		vname, ts := p.parseDeclarator(ts)
 		if vname == "" {
@@ -1282,7 +1315,7 @@ func (p *Parser) parseLocalDeclList(isStatic bool) []StmtOrDecl {
 		if (ts.Base == "" || ts.Base == "auto") && init != nil {
 			ts = p.inferType(init, ts)
 		}
-		items = append(items, StmtOrDecl{Decl: &VarDecl{Type: ts, Name: vname, Init: init, IsStatic: isStatic}})
+		items = append(items, StmtOrDecl{Decl: &VarDecl{Pos: declPos, Type: ts, Name: vname, Init: init, IsStatic: isStatic}})
 		if !p.match(lexer.COMMA) {
 			break
 		}
@@ -1292,6 +1325,7 @@ func (p *Parser) parseLocalDeclList(isStatic bool) []StmtOrDecl {
 }
 
 func (p *Parser) parseIfStmt() Stmt {
+	ifPos := p.pos()
 	p.expect(lexer.KW_IF)
 	p.expect(lexer.LPAREN)
 	cond := p.parseExpr()
@@ -1301,19 +1335,21 @@ func (p *Parser) parseIfStmt() Stmt {
 	if p.match(lexer.KW_ELSE) {
 		elseStmt = p.parseStatement()
 	}
-	return &IfStmt{Cond: cond, Then: then, Else: elseStmt}
+	return &IfStmt{Pos: ifPos, Cond: cond, Then: then, Else: elseStmt}
 }
 
 func (p *Parser) parseWhileStmt() Stmt {
+	whilePos := p.pos()
 	p.expect(lexer.KW_WHILE)
 	p.expect(lexer.LPAREN)
 	cond := p.parseExpr()
 	p.expect(lexer.RPAREN)
 	body := p.parseStatement()
-	return &WhileStmt{Cond: cond, Body: body}
+	return &WhileStmt{Pos: whilePos, Cond: cond, Body: body}
 }
 
 func (p *Parser) parseForStmt() Stmt {
+	forPos := p.pos()
 	p.expect(lexer.KW_FOR)
 	p.expect(lexer.LPAREN)
 
@@ -1322,13 +1358,14 @@ func (p *Parser) parseForStmt() Stmt {
 	if p.isTypeKeyword() {
 		ts := p.parseTypeSpec()
 		if p.tok.Type == lexer.IDENTIFIER {
+			declPos := p.pos()
 			vname := p.tok.Value
 			p.advance()
 			var initExpr Expr
 			if p.match(lexer.OP_ASSIGN) {
 				initExpr = p.parseInitOrExpr()
 			}
-			init = StmtOrDecl{Decl: &VarDecl{Type: ts, Name: vname, Init: initExpr}}
+			init = StmtOrDecl{Decl: &VarDecl{Pos: declPos, Type: ts, Name: vname, Init: initExpr}}
 		}
 	} else if p.tok.Type != lexer.SEMICOLON {
 		initExpr := p.parseExpr()
@@ -1351,17 +1388,18 @@ func (p *Parser) parseForStmt() Stmt {
 	p.expect(lexer.RPAREN)
 
 	body := p.parseStatement()
-	return &ForStmt{Init: init, Cond: cond, Post: post, Body: body}
+	return &ForStmt{Pos: forPos, Init: init, Cond: cond, Post: post, Body: body}
 }
 
 func (p *Parser) parseReturnStmt() Stmt {
+	retPos := p.pos()
 	p.expect(lexer.KW_RETURN)
 	var expr Expr
 	if p.tok.Type != lexer.SEMICOLON {
 		expr = p.parseExpr()
 	}
 	p.expect(lexer.SEMICOLON)
-	return &ReturnStmt{Expr: expr}
+	return &ReturnStmt{Pos: retPos, Expr: expr}
 }
 
 func (p *Parser) parseTypedef() Node {
@@ -1803,11 +1841,13 @@ func constIntVal(e Expr) (int64, bool) {
 }
 
 func (p *Parser) parseSwitchStmt() Stmt {
+	swPos := p.pos()
 	p.expect(lexer.KW_SWITCH)
 	p.expect(lexer.LPAREN)
 	cond := p.parseExpr()
 	p.expect(lexer.RPAREN)
 	p.expect(lexer.LBRACE)
+	p.switchDepth++
 	var cases []CaseClause
 	var defaultStmt Stmt
 	var preamble Stmt
@@ -1816,12 +1856,16 @@ func (p *Parser) parseSwitchStmt() Stmt {
 	}
 	for p.tok.Type != lexer.RBRACE && p.tok.Type != lexer.EOF {
 		if p.tok.Type == lexer.KW_CASE {
+			casePos := p.pos()
 			p.advance()
 			val := p.parseExpr()
 			p.expect(lexer.COLON)
 			body := p.parseSwitchBody()
-			cases = append(cases, CaseClause{Value: val, Body: body})
+			cases = append(cases, CaseClause{Pos: casePos, Value: val, Body: body})
 		} else if p.tok.Type == lexer.KW_DEFAULT {
+			if defaultStmt != nil {
+				p.errorAtToken("multiple default labels in one switch")
+			}
 			p.advance()
 			p.expect(lexer.COLON)
 			defaultStmt = p.parseSwitchBody()
@@ -1831,8 +1875,9 @@ func (p *Parser) parseSwitchStmt() Stmt {
 			}
 		}
 	}
+	p.switchDepth--
 	p.expect(lexer.RBRACE)
-	return &SwitchStmt{Cond: cond, Cases: cases, Default: defaultStmt, Preamble: preamble}
+	return &SwitchStmt{Pos: swPos, Cond: cond, Cases: cases, Default: defaultStmt, Preamble: preamble}
 }
 
 // parseSwitchBody parses statements until case, default, or end of switch.
@@ -1851,6 +1896,7 @@ func (p *Parser) parseSwitchBody() Stmt {
 	return cs
 }
 func (p *Parser) parseDoWhileStmt() Stmt {
+	doPos := p.pos()
 	p.expect(lexer.KW_DO)
 	body := p.parseStatement()
 	p.expect(lexer.KW_WHILE)
@@ -1858,7 +1904,7 @@ func (p *Parser) parseDoWhileStmt() Stmt {
 	cond := p.parseExpr()
 	p.expect(lexer.RPAREN)
 	p.expect(lexer.SEMICOLON)
-	return &DoWhileStmt{Body: body, Cond: cond}
+	return &DoWhileStmt{Pos: doPos, Body: body, Cond: cond}
 }
 
 // ----- expression parsing -----
@@ -2406,6 +2452,7 @@ func (p *Parser) parsePrimaryExpr() Expr {
 		p.advance()
 		return &IntegerExpr{Value: 0}
 	case lexer.IDENTIFIER:
+		idPos := p.pos()
 		name := p.tok.Value
 		// Check for enum constant
 		if p.enums != nil {
@@ -2415,7 +2462,7 @@ func (p *Parser) parsePrimaryExpr() Expr {
 			}
 		}
 		p.advance()
-		return &IdentExpr{Name: name}
+		return &IdentExpr{Pos: idPos, Name: name}
 	case lexer.LPAREN:
 		// Check for GNU statement expression ({ ... }) or cast expression (type)expr
 		next := p.peekToken()

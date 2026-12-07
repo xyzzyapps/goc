@@ -204,3 +204,68 @@ helper:
 		t.Fatal("expected duplicate symbol error")
 	}
 }
+
+func TestSourceLineInfo(t *testing.T) {
+	src := `.file 1 "a.c"
+	.text
+	.globl f
+f:
+	.loc 1 3
+	.gocfunc f, 3
+	movq %rax, %rbx
+	.loc 1 4
+	movq %rbx, %rcx
+	ret
+`
+	obj, err := Assemble(src)
+	if err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	if len(obj.Funcs) != 1 {
+		t.Fatalf("funcs = %+v, want 1 entry", obj.Funcs)
+	}
+	if f := obj.Funcs[0]; f.Name != "f" || f.Line != 3 || f.File != "a.c" || f.Off != 0 {
+		t.Fatalf("func entry = %+v", f)
+	}
+	if len(obj.LineInfo) != 2 {
+		t.Fatalf("line info = %+v, want 2 entries", obj.LineInfo)
+	}
+	if e := obj.LineInfo[0]; e.Line != 3 || e.File != "a.c" || e.Off != 0 {
+		t.Fatalf("entry 0 = %+v", e)
+	}
+	if e := obj.LineInfo[1]; e.Line != 4 || e.Off != 3 {
+		t.Fatalf("entry 1 = %+v", e)
+	}
+}
+
+func TestMergeAdjustsLineInfo(t *testing.T) {
+	src := `.file 1 "a.c"
+	.loc 1 7
+	.gocfunc f, 7
+	movq %rax, %rbx
+`
+	o1, err := Assemble(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2, err := Assemble(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := Merge(o1, o2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged.LineInfo) != 2 {
+		t.Fatalf("line info = %+v, want 2 entries", merged.LineInfo)
+	}
+	if merged.LineInfo[0].Off != 0 {
+		t.Fatalf("entry 0 off = %d, want 0", merged.LineInfo[0].Off)
+	}
+	if merged.LineInfo[1].Off == 0 {
+		t.Fatalf("entry 1 off = 0, want adjusted offset")
+	}
+	if len(merged.Funcs) != 2 || merged.Funcs[1].Name != "f" {
+		t.Fatalf("funcs = %+v", merged.Funcs)
+	}
+}

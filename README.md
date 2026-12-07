@@ -31,6 +31,7 @@ Language, ABI, headers, and runtime contracts: [`SPEC.md`](./SPEC.md). Remaining
 | **Struct / Union / Enum** | ✅ | Field alignment & padding, `__attribute__((packed\|aligned))`, comma-separated fields, packed bit-fields, `> 8`-byte struct pass/copy/return (`sret`), C23 fixed-underlying-type enums (`enum E : unsigned char`), `typedef` |
 | **Control Flow** | ✅ | `if`/`else`, `while`, `for` (block-scoped init), `do`/`while`, `switch`/`case`/`default` (single-eval, fallthrough, `break`), `break`, `continue`, `goto`, function-scoped labels |
 | **Operators & Builtins** | ✅ | Full C precedence, constant folding, signed/unsigned `/` `%`, signed/unsigned comparisons & shifts, short-circuit `&&`/`||`, bitwise `&\|^~`, single-eval compound assignments (`+=`..`>>=`), pointer arithmetic (`p+n`, `p2-p1`), ternary `?:`, `sizeof` (incl. runtime VLA), `_Alignof`, compound literals `(T){...}`, `_Generic`, `__builtin_constant_p`, `__builtin_popcount`/`ctz`/`clz`/`ffs`/`bswap*`/`*_overflow`, hardware `LOCK` `__sync_*`/`__atomic_*` |
+| **Diagnostics** | ✅ | Semantic analysis (`internal/sema`): scope resolution, redeclarations, control-flow and type checks, warnings; include-aware error locations; `-g` DWARF debug info for native output |
 | **Playground** | ✅ `goccd` | Web UI at `:8080` with Go Plan 9 & Native x86-64 target selector, sandboxed preprocessing, request limits, and graceful shutdown |
 
 ## Quick Start
@@ -144,7 +145,11 @@ goc/
 │   ├── lexer/           # Hand-written C tokenizer (wide strings, imag, __int128, C23)
 │   ├── preprocessor/    # C preprocessor engine
 │   ├── parser/          # Recursive descent parser, typed AST, constant folder (fold.go) & TU scoping (tu.go)
+│   ├── sema/            # Semantic analysis: scopes, type checks, control-flow checks
 │   ├── codegen/         # Go Plan 9 amd64 & arm64 (codegen.go, arm64_gen.go, gowrap.go) & Native x86-64 (native.go)
+│   ├── optimize/        # Peephole optimizer: value numbering, DSE, register coalescing
+│   ├── dwarf/           # DWARF v4 encoder (.debug_info/.debug_abbrev/.debug_line)
+│   ├── bundle/          # Embedded gocrt sources + standard headers for self-contained --go builds
 │   ├── asmx64/          # Built-in x86-64 AT&T assembler & selective .o/.a linker
 │   ├── pewrite/         # Built-in Windows PE32+ executable linker (with constructor dispatch)
 │   └── elfwrite/        # Built-in static Linux x86-64 ELF64 executable linker
@@ -164,9 +169,11 @@ goc/
 │   ├── staticlink/      # Multi-TU static scoping, .a selective archiving, -emit-go-pkg, -static CRT tests
 │   ├── win32ui/         # Headless Win32 WndProc callback & GDI DIB pixel readback tests
 │   ├── libs/            # Real-world C library tests (BearSSL, Mbed TLS, libcurl, SQLite, raylib, SDL2, GLFW, Lua, nghttp3, miniaudio, tbox)
+│   ├── bench/           # Backend code-quality benchmarks (go test -bench)
 │   └── arm64/           # Cross-platform Android/Linux/macOS/Windows ARM64 & BearSSL Android build tests
 ├── test_gocrt/          # End-to-end Go toolchain compile + link + execute test suite
-├── .github/workflows/   # CI workflow (Windows + Linux)
+├── .github/workflows/   # CI workflow (Windows + Linux) & manual full-compat workflow
+├── TODO.md              # Remaining production-readiness work
 ├── SPEC.md              # Language, ABI, headers, and runtime specification
 └── INCOMPATIBLE.md      # Remaining hard boundaries
 ```
@@ -180,6 +187,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
 
 # Full test suite with race detector (includes Go-toolchain & Native PE E2E execution tests)
 go test -race -count=1 ./...
+
+# Fuzz the front end (seed corpora also run during go test)
+go test -fuzz=FuzzLexer ./internal/lexer
+go test -fuzz=FuzzPreprocessor ./internal/preprocessor
+go test -fuzz=FuzzParser ./internal/parser
+
+# Backend code-quality benchmarks
+go test -bench . -benchtime 3x ./tests/bench
 ```
 
 ## License

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"goc/internal/asmx64"
+	"goc/internal/dwarf"
 )
 
 // Options configures PE32+ linking.
@@ -17,6 +18,8 @@ type Options struct {
 	ExtraImports map[string]string // optional symbol -> DLL overrides
 	AllowUnknown bool              // if true, map unknown symbols to FallbackDLL instead of erroring
 	FallbackDLL  string            // DLL used when AllowUnknown is true
+	Debug        bool              // emit DWARF debug sections
+	CompDir      string            // compilation directory recorded in DWARF
 }
 
 var dllOf = map[string]string{
@@ -492,7 +495,38 @@ func LinkWithOptions(obj *asmx64.Object, opts Options) ([]byte, error) {
 		name: ".bss", vsz: uint32(bssSize), va: bssRVA,
 		rawsz: 0, rawp: 0, chars: 0xC0000080,
 	})
-	sizeOfImage := align(bssRVA+uint32(bssSize), sectAlign)
+	curVA = align(curVA+uint32(bssSize), sectAlign)
+
+	// Optional DWARF debug sections. PE section names are limited to 8 bytes,
+	// so long names live in a COFF string table and are referenced as "/off".
+	var strTab []byte
+	debugRaw := uint32(0)
+	if opts.Debug {
+		strTab = make([]byte, 4) // total length, patched below
+		addName := func(name string) string {
+			off := len(strTab)
+			strTab = append(strTab, name...)
+			strTab = append(strTab, 0)
+			return fmt.Sprintf("/%d", off)
+		}
+		sections := dwarf.FromObject(obj, imageBase+uint64(textRVA)+uint64(stubLen), "gocc", opts.CompDir)
+		for _, name := range []string{".debug_abbrev", ".debug_info", ".debug_line"} {
+			data, ok := sections[name]
+			if !ok {
+				continue
+			}
+			raw := align(uint32(len(data)), fileAlign)
+			sects = append(sects, sectSpec{
+				name: addName(name), vsz: uint32(len(data)), va: curVA,
+				rawsz: raw, rawp: curRaw, chars: 0x42000040, bytes: data,
+			})
+			curVA = align(curVA+uint32(len(data)), sectAlign)
+			curRaw += raw
+			debugRaw += raw
+		}
+		binary.LittleEndian.PutUint32(strTab, uint32(len(strTab)))
+	}
+	sizeOfImage := align(curVA, sectAlign)
 
 	// Helper: resolve any symbol to its RVA.
 	resolveRVA := func(sym string) (uint64, bool) {
@@ -591,12 +625,21 @@ func LinkWithOptions(obj *asmx64.Object, opts Options) ([]byte, error) {
 	binary.LittleEndian.PutUint16(coff[2:], uint16(len(sects)))
 	binary.LittleEndian.PutUint16(coff[16:], 0xF0)   // SizeOfOptionalHeader
 	binary.LittleEndian.PutUint16(coff[18:], 0x0023) // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+	if len(strTab) > 0 {
+		// The COFF string table follows the (empty) symbol table.
+		strOff := uint32(sizeOfHeaders)
+		for _, s := range sects {
+			strOff += s.rawsz
+		}
+		binary.LittleEndian.PutUint32(coff[8:], strOff) // PointerToSymbolTable
+		binary.LittleEndian.PutUint32(coff[12:], 0)     // NumberOfSymbols
+	}
 	buf.Write(coff)
 
 	opt := make([]byte, 0xF0)
 	binary.LittleEndian.PutUint16(opt[0:], 0x20B) // PE32+
 	binary.LittleEndian.PutUint32(opt[4:], textRaw)
-	binary.LittleEndian.PutUint32(opt[8:], rdataRaw+dataRaw)
+	binary.LittleEndian.PutUint32(opt[8:], rdataRaw+dataRaw+debugRaw)
 	binary.LittleEndian.PutUint32(opt[12:], uint32(bssSize))
 	binary.LittleEndian.PutUint32(opt[16:], textRVA) // AddressOfEntryPoint
 	binary.LittleEndian.PutUint32(opt[20:], textRVA) // BaseOfCode
@@ -650,6 +693,9 @@ func LinkWithOptions(obj *asmx64.Object, opts Options) ([]byte, error) {
 		for buf.Len()%int(fileAlign) != 0 {
 			buf.WriteByte(0)
 		}
+	}
+	if len(strTab) > 0 {
+		buf.Write(strTab)
 	}
 	return buf.Bytes(), nil
 }

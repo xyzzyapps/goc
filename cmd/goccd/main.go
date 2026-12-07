@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"goc/internal/lexer"
 	"goc/internal/parser"
 	"goc/internal/preprocessor"
+	"goc/internal/sema"
 )
 
 //go:embed static/index.html
@@ -242,8 +244,21 @@ func compileString(source, target, includeDir string) (asm string, errs []string
 	p := parser.New(l)
 	prog := p.ParseProgram()
 
-	errs = append(errs, l.Errors()...)
-	errs = append(errs, p.Errors()...)
+	origins := pp.LineOrigins()
+	for _, e := range l.Errors() {
+		errs = append(errs, remapDiag(e, origins))
+	}
+	for _, e := range p.Errors() {
+		errs = append(errs, remapDiag(e, origins))
+	}
+	for _, d := range sema.Check(prog) {
+		file, line := originOf(origins, d.Pos.Line)
+		sev := ""
+		if d.Severity == sema.Warning {
+			sev = "warning: "
+		}
+		errs = append(errs, fmt.Sprintf("%s:%d:%d: %s%s", file, line, d.Pos.Col, sev, d.Message))
+	}
 
 	if target == "native" {
 		asm = codegen.NewNative().Generate(prog)
@@ -251,6 +266,33 @@ func compileString(source, target, includeDir string) (asm string, errs []string
 		asm = codegen.New().Generate(prog)
 	}
 	return asm, errs
+}
+
+// originOf maps a line of preprocessed playground source back to its original
+// file and line.
+func originOf(origins []preprocessor.LineOrigin, line int) (string, int) {
+	if line >= 1 && line <= len(origins) {
+		if o := origins[line-1]; o.File != "" {
+			return o.File, o.Line
+		}
+	}
+	return "playground.c", line
+}
+
+// remapDiag rewrites a "line:col: message" diagnostic so it points at the
+// original source location instead of the preprocessed stream.
+func remapDiag(e string, origins []preprocessor.LineOrigin) string {
+	parts := strings.SplitN(e, ":", 3)
+	if len(parts) < 3 {
+		return e
+	}
+	line, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	col, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil {
+		return e
+	}
+	file, oline := originOf(origins, line)
+	return fmt.Sprintf("%s:%d:%d: %s", file, oline, col, strings.TrimSpace(parts[2]))
 }
 
 // openURL opens a URL in the default browser.

@@ -38,6 +38,7 @@ type nativeGlobal struct {
 // (Windows x64 on windows, System V AMD64 on Unix).
 type Native struct {
 	TargetOS string // "windows" or "linux"/"darwin"; defaults to runtime.GOOS
+	Debug    bool   // emit .file/.loc/.gocfunc directives for DWARF
 
 	out          strings.Builder // final output buffer
 	cur          *strings.Builder // current emission target (out or fnBody)
@@ -68,6 +69,8 @@ type Native struct {
 	wstrings     map[string]string
 	strSeq       int
 	floatLabels  map[uint64]string
+	fileIDs      map[string]int // debug file name -> .file number
+	curFileID    int            // active .file number
 }
 
 func NewNative() *Native {
@@ -99,6 +102,8 @@ func (g *Native) Generate(prog *parser.Program) string {
 	g.floatLabels = make(map[uint64]string)
 	g.strongFuncs = make(map[string]bool)
 	g.strongGlobs = make(map[string]bool)
+	g.fileIDs = make(map[string]int)
+	g.curFileID = 0
 	g.cur = &g.out
 
 	// Pre-register function signatures, strong symbols, and global types so forward references work.
@@ -802,6 +807,9 @@ func (g *Native) genFunction(f *parser.FunctionDecl) {
 	g.maxTemps = 0
 	g.maxCallArgs = 0
 	g.loopStack = nil
+	if g.Debug && f.File != "" {
+		g.curFileID = g.fileID(f.File)
+	}
 
 	// Reserve total local space upper bound and pre-compute callArea for VLAs.
 	var preArgs int
@@ -951,6 +959,15 @@ func (g *Native) genFunction(f *parser.FunctionDecl) {
 	}
 	g.emit("\t.globl %s", f.Name)
 	g.emit("%s:", f.Name)
+	if g.Debug {
+		if f.File != "" {
+			g.emit("\t.file %d %q", g.curFileID, f.File)
+		}
+		if f.Pos.Line > 0 {
+			g.emit("\t.loc %d %d", g.curFileID, f.Pos.Line)
+		}
+		g.emit("\t.gocfunc %s, %d", f.Name, f.Pos.Line)
+	}
 	g.emit("\tpushq %%rbp")
 	g.emit("\tmovq %%rsp, %%rbp")
 	if frame > 0 {
@@ -1013,6 +1030,9 @@ func (g *Native) genCompound(cs *parser.CompoundStmt) {
 }
 
 func (g *Native) genVar(d *parser.VarDecl) {
+	if g.Debug && d.Pos.Line > 0 {
+		g.emit("\t.loc %d %d", g.curFileID, d.Pos.Line)
+	}
 	if d.IsStatic {
 		g.staticSeq++
 		sym := fmt.Sprintf(".Lstatic_%s_%s_%d", g.funcName, d.Name, g.staticSeq)
@@ -1386,6 +1406,11 @@ func (g *Native) genCond(e parser.Expr) {
 }
 
 func (g *Native) genStmt(s parser.Stmt) {
+	if g.Debug {
+		if pos := stmtPos(s); pos.Line > 0 {
+			g.emit("\t.loc %d %d", g.curFileID, pos.Line)
+		}
+	}
 	switch st := s.(type) {
 	case *parser.CompoundStmt:
 		g.genCompound(st)
@@ -3185,4 +3210,49 @@ func (g *Native) abiRegs() (intRegs, xmm []string) {
 	}
 	return []string{"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"},
 		[]string{"%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"}
+}
+
+// fileID returns the .file number for a debug source path, assigning one on
+// first use.
+func (g *Native) fileID(path string) int {
+	if g.fileIDs == nil {
+		g.fileIDs = make(map[string]int)
+	}
+	if id, ok := g.fileIDs[path]; ok {
+		return id
+	}
+	id := len(g.fileIDs) + 1
+	g.fileIDs[path] = id
+	return id
+}
+
+// stmtPos returns the source position of a statement, if it carries one.
+func stmtPos(s parser.Stmt) parser.Pos {
+	switch st := s.(type) {
+	case *parser.ExprStmt:
+		return st.Pos
+	case *parser.IfStmt:
+		return st.Pos
+	case *parser.WhileStmt:
+		return st.Pos
+	case *parser.ForStmt:
+		return st.Pos
+	case *parser.ReturnStmt:
+		return st.Pos
+	case *parser.BreakStmt:
+		return st.Pos
+	case *parser.ContinueStmt:
+		return st.Pos
+	case *parser.DoWhileStmt:
+		return st.Pos
+	case *parser.SwitchStmt:
+		return st.Pos
+	case *parser.GotoStmt:
+		return st.Pos
+	case *parser.LabelStmt:
+		return st.Pos
+	case *parser.AsmStmt:
+		return st.Pos
+	}
+	return parser.Pos{}
 }

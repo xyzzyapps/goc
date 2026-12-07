@@ -40,6 +40,23 @@ type Object struct {
 	Relocs     []Reloc         // relocations in .text
 	DataRelocs []Reloc         // relocations in .data (RelABS64)
 	Undef      []string        // deterministic list of unresolved symbols
+	LineInfo   []LineEntry     // source positions inside Text, ordered by Off
+	Funcs      []FuncEntry     // function symbols with their source line
+}
+
+// LineEntry maps a Text offset to a source position.
+type LineEntry struct {
+	Off  int
+	File string
+	Line int
+}
+
+// FuncEntry describes a function defined in Text.
+type FuncEntry struct {
+	Name string
+	Off  int
+	File string
+	Line int
 }
 
 // Encode serializes an Object into a standalone .o byte slice.
@@ -169,6 +186,12 @@ func Merge(objs ...*Object) (*Object, error) {
 		}
 		for _, c := range obj.Ctors {
 			out.Ctors = append(out.Ctors, remap(c))
+		}
+		for _, le := range obj.LineInfo {
+			out.LineInfo = append(out.LineInfo, LineEntry{Off: tBase + le.Off, File: le.File, Line: le.Line})
+		}
+		for _, fe := range obj.Funcs {
+			out.Funcs = append(out.Funcs, FuncEntry{Name: remap(fe.Name), Off: tBase + fe.Off, File: fe.File, Line: fe.Line})
 		}
 		for name, sz := range obj.Bss {
 			n := remap(name)
@@ -323,6 +346,7 @@ func Assemble(src string) (*Object, error) {
 		dataOff:  make(map[string]int),
 		bss:      make(map[string]int),
 		weak:     make(map[string]bool),
+		files:    make(map[int]string),
 		section:  "text",
 	}
 	lines := strings.Split(src, "\n")
@@ -348,6 +372,8 @@ func Assemble(src string) (*Object, error) {
 		Relocs:     a.relocs,
 		DataRelocs: a.dataRelocs,
 		Undef:      undef,
+		LineInfo:   a.lineInfo,
+		Funcs:      a.funcs,
 	}, nil
 }
 
@@ -364,6 +390,12 @@ type assembler struct {
 	relocs     []Reloc
 	dataRelocs []Reloc
 	section    string
+
+	files    map[int]string // .file number -> name
+	curFile  int            // active .file number
+	curLine  int            // active .loc line
+	lineInfo []LineEntry
+	funcs    []FuncEntry
 }
 
 func stripAsmComment(line string) string {
@@ -412,7 +444,29 @@ func (a *assembler) line(raw string, no int) error {
 		}
 		return nil
 	}
+	a.recordLoc()
 	return a.instr(line, no)
+}
+
+// recordLoc remembers the source position of the next text instruction.
+func (a *assembler) recordLoc() {
+	if a.section != "text" || a.curLine == 0 {
+		return
+	}
+	file := a.files[a.curFile]
+	off := len(a.text)
+	n := len(a.lineInfo)
+	if n > 0 && a.lineInfo[n-1].Off == off {
+		// Several directives before the first instruction: the last wins.
+		a.lineInfo[n-1] = LineEntry{Off: off, File: file, Line: a.curLine}
+		return
+	}
+	if n > 0 {
+		if last := a.lineInfo[n-1]; last.File == file && last.Line == a.curLine {
+			return
+		}
+	}
+	a.lineInfo = append(a.lineInfo, LineEntry{Off: off, File: file, Line: a.curLine})
 }
 
 func (a *assembler) curDataBuf() *[]byte {
@@ -430,7 +484,50 @@ func (a *assembler) directive(line string) error {
 	op := fs[0]
 	rest := strings.TrimSpace(line[len(op):])
 	switch op {
-	case ".file", ".globl", ".global", ".local", ".type", ".size", ".ident":
+	case ".file":
+		// .file N "name" (gas-style) is used for debug info. A bare
+		// .file "name" is the legacy prologue directive and is ignored.
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 {
+			if id, err := strconv.Atoi(fields[0]); err == nil {
+				name := strings.TrimSpace(strings.Join(fields[1:], " "))
+				if unq, err := strconv.Unquote(name); err == nil {
+					name = unq
+				} else {
+					name = strings.Trim(name, `"`)
+				}
+				a.files[id] = name
+			}
+		}
+		return nil
+	case ".loc":
+		// .loc fileno line [column]
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 {
+			id, err1 := strconv.Atoi(fields[0])
+			line, err2 := strconv.Atoi(fields[1])
+			if err1 == nil && err2 == nil {
+				a.curFile = id
+				a.curLine = line
+			}
+		}
+		return nil
+	case ".gocfunc":
+		// .gocfunc name, declline
+		name := ""
+		line := 0
+		fields := strings.Fields(strings.ReplaceAll(rest, ",", " "))
+		if len(fields) > 0 {
+			name = fields[0]
+		}
+		if len(fields) > 1 {
+			line, _ = strconv.Atoi(fields[1])
+		}
+		if name != "" {
+			a.funcs = append(a.funcs, FuncEntry{Name: name, Off: len(a.text), File: a.files[a.curFile], Line: line})
+		}
+		return nil
+	case ".globl", ".global", ".local", ".type", ".size", ".ident":
 		return nil
 	case ".weak":
 		if sym := strings.TrimSpace(rest); sym != "" {
