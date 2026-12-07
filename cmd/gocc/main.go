@@ -27,7 +27,7 @@ import (
 	"goc/internal/preprocessor"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 type errorMsg struct {
 	File    string
